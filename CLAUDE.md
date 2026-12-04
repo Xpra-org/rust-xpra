@@ -387,6 +387,18 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
       that monitor, negative or not. Which monitor gets named does not affect correctness: the
       server resolves the pair as `(monitor origin) + offset` with the offset measured against that
       same monitor, so the absolute point it lands on is the same whichever one is picked.
+    - **Resize counter**: `window-move-resize` (field 6) and `window-resized` (field 4) end with
+      a per-window counter, which `XpraWindow.resize_counter` keeps and `window-configure` echoes
+      as `resize-counter`. A configure carrying an older counter than the latest one sent was
+      sent before we saw the application's own move, so the server ignores its geometry
+      (`is_stale_configure`, xpra `server/source/window.py`) instead of undoing that move.
+      **It starts at 1, not 0**: 1 is the geometry of the `window-create` itself, and 0 tells the
+      server that the client does not use counters at all, so none of its configures are ever
+      stale. Verified against upstream main by freezing the client (`kill -STOP`), moving its
+      local window and the remote one, then resuming it: the server logs `resize counter 1 is out
+      of date` and the application's position stays. A 7.x server reads the key but never
+      increments its own counter, so nothing changes there. Not sent with pointer events: the
+      server only reads it there alongside `window-position`, which this client does not send.
     - **Window metadata**: `metadata.supported` is limited to the properties this backend applies:
       title, decorations, fullscreen, maximized/iconic state, above/below level, size
       constraints, attention-requested (an informational `request_user_attention`, never for an

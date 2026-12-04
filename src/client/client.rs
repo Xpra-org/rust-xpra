@@ -580,6 +580,21 @@ fn disconnect_is_an_error(reason: &str) -> bool {
     reason.contains("error") || (reason.contains("timeout") && reason != "idle timeout")
 }
 
+// Remember the `resize_counter` trailing a `window-move-resize` (field 6) or `window-resized`
+// (field 4), for `send_window_configure` to echo. The field is optional - the legacy
+// `configure-override-redirect` has none, and indexing past the end of a packet panics - and a
+// 7.x server always sends 0; neither may reset the counter we already have (see
+// `XpraWindow::resize_counter` for why it must not drop to 0).
+// Set before the move/resize is requested, so the `Moved`/`Resized` it causes reports it.
+fn update_resize_counter(window: &mut XpraWindow, packet: &Packet, index: u8) {
+    if packet.len() > index as usize {
+        let counter = packet.get_u64(index);
+        if counter > 0 {
+            window.resize_counter = counter;
+        }
+    }
+}
+
 // Read one `mmap` draw packet: instead of pixel data it carries (offset, length) pairs into the
 // shared memory area the server has been writing frames into (see mmap.rs). Runs on the decode
 // thread, in place of a decoder, and hands back the same tightly packed BGRX buffer the real
@@ -1232,10 +1247,20 @@ impl XpraClient {
     // geometry to report and, when we can place its origin on a local monitor, the monitor-relative
     // form of that origin - omitting "state"/"properties" is the same as the empty dicts the old
     // packet had to carry.
+    // `resize-counter` echoes the last counter the server sent for this window (see
+    // `update_resize_counter`), which is how it tells a configure sent *before* we received its
+    // latest `window-move-resize` / `window-resized`: such a geometry is ignored rather than
+    // applied, since it would undo the application's own move or resize (`is_stale_configure`,
+    // xpra server/source/window.py). Harmless on a 7.x server, which reads the key
+    // (`client_configure_window`) but never increments its own counter past 0, so it never finds
+    // one stale either.
     fn send_window_configure(&mut self, wid: u64, x: i32, y: i32, w: u32, h: u32) {
         let mut config = json!({ "geometry": [x, y, w, h] });
         if let Some(monitor) = self.window_monitor_descriptor(wid, x, y) {
             config["monitor"] = monitor;
+        }
+        if let Some(window) = self.windows.get(&wid) {
+            config["resize-counter"] = json!(window.resize_counter);
         }
         let packet = json!(["window-configure", wid, config]);
         self.write_json(packet);
@@ -2566,6 +2591,7 @@ impl XpraClient {
         let w = packet.get_u32(4);
         let h = packet.get_u32(5);
         let s = window.scale();
+        update_resize_counter(window, packet, 6);
 
         if let Some(outer) = window.to_outer_position(scaling::to_local(x, s), scaling::to_local(y, s)) {
             window.window.set_outer_position(outer);
@@ -2591,6 +2617,7 @@ impl XpraClient {
         let w = packet.get_u32(2);
         let h = packet.get_u32(3);
         let s = window.scale();
+        update_resize_counter(window, packet, 4);
         let size = PhysicalSize::new(scaling::to_local_size(w, s), scaling::to_local_size(h, s));
         let _ = window.window.request_inner_size(size);
     }

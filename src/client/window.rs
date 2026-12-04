@@ -46,6 +46,13 @@ pub struct XpraWindow {
     // absolute position of the pointer as of the last CursorMoved event, in server pixels:
     // button and wheel events don't carry a position of their own.
     pub last_cursor: (i32, i32),
+    // The last `resize_counter` the server attached to a `window-move-resize` / `window-resized`,
+    // echoed as `resize-counter` in every `window-configure` (see client.rs
+    // `send_window_configure`). Starts at 1, which is the server's number for the geometry of the
+    // `window-create` itself - its first move or resize is 2 (`next_resize_counter`, xpra
+    // server/source/window.py). Not 0: the server reads that as "this client does not use the
+    // counters" and never considers its configures stale.
+    pub resize_counter: u64,
     // Regions of the *surface* to rewrite since the last present, and the damage of the frames
     // before it: softbuffer hands back a recycled buffer holding the pixels we presented `age`
     // frames ago, so a partial copy has to replay the damage of those frames to catch it up.
@@ -92,6 +99,7 @@ impl XpraWindow {
             disabled: false,
             paint_debug: cfg!(debug_assertions),
             last_cursor: (0, 0),
+            resize_counter: 1,
             dirty: Vec::new(),
             history: VecDeque::new(),
             zero_age_streak: 0,
