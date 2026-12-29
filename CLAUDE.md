@@ -28,7 +28,7 @@ see `build.rs` under "Known repo quirks"; without one the build still succeeds, 
 ```shell
 cargo build
 ./target/debug/xpra HOST:PORT     # xpra.exe on Windows
-./target/debug/xpra wss://HOST:PORT/
+./target/debug/xpra wss://HOST[:PORT]/
 ./target/debug/xpra               # no argument: ask for the details (src/client/connect_dialog.rs)
 ./target/debug/xpra --help        # or -h: the target forms and the environment variables
 ./target/debug/xpra --version     # `CLIENT_VERSION` only (= the crate version)
@@ -69,10 +69,16 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     `protocol://host:port/path` URI. `Scheme` is one of `Tcp`/`Tls`/`WebSocket`/`WebSocketTls`/`Ssh`/`Socket`
     (`tcp`/`ssl`/`ws`/`wss`/`ssh`/`socket`); anything else is rejected. `socket:///absolute/path` and its bare
     `/absolute/path` shorthand put the pathname in `address` and leave `path` empty.
-    `host_only` strips the port for use as the TLS SNI/hostname argument (handles bracketed IPv6 correctly).
-    `Ssh` alone allows a `user@` authority prefix (→ `username`) and defaults the port to 22 if omitted (the other
-    schemes always require an explicit port); its `path` is stripped of the leading `/` since it's passed through
-    as a bare xpra display number, not a URI path.
+    `address` always ends in a port, bar for `Socket`: `with_port` checks the one given, or adds
+    `Scheme::default_port` - 80 for `ws` and 443 for `wss` (RFC 6455 section 3), 22 for `ssh`. `tcp`, `ssl` and a
+    bare `host` have none and are rejected with "missing port", since the standard library would call that an
+    "invalid socket address". The colons inside `[...]` are not a port; an unbracketed `::1:10000` is still
+    accepted, with the port after the last colon.
+    `host_only` strips the port, and the brackets of an IPv6 address, for use as the TLS SNI/hostname argument.
+    `Target::http_host` is what goes in the websocket `Host` header: without the port when it is the scheme's
+    default, as browsers write it, because a reverse proxy may match that header exactly.
+    `Ssh` alone allows a `user@` authority prefix (→ `username`); its `path` is stripped of the leading `/` since
+    it's passed through as a bare xpra display number, not a URI path.
   - `net/connection.rs`: `Connection` is an enum (`Tcp`/`Tls`/`WebSocket`/`WebSocketTls`/`Ssh`, plus Unix-only
     `Socket`) implementing
     `Read`/`Write` by dispatching to whichever transport is active, so the rest of the codebase (`io.rs`,
@@ -104,6 +110,10 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     over the underlying stream (`TcpStream` for `ws://`, `SharedTlsStream` for `wss://`) via the `CloneableStream`
     trait, whose `write_frame` is what routes TLS writes through the atomic `SharedTlsStream::write_all` above.
     Requires a `Sec-WebSocket-Protocol: binary` header for the xpra server to accept the upgrade.
+    When the upgrade is refused, `refusal` adds the first line of the response's body to the error, which is often
+    the only place with the reason: only for `text/plain` with a `Content-Length`, at most 1024 bytes, stopping at
+    the end of that line rather than waiting for the rest, and without control characters, since it ends up in a
+    terminal.
     `WebSocketStream` buffers one reassembled (defragmented) message at a time and serves it through `Read`,
     transparently answering pings.
   - `net/sha1.rs`: a self-contained SHA1 (only used for the websocket accept-hash, not security-sensitive) — has
