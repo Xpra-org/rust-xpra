@@ -387,6 +387,18 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
       that monitor, negative or not. Which monitor gets named does not affect correctness: the
       server resolves the pair as `(monitor origin) + offset` with the offset measured against that
       same monitor, so the absolute point it lands on is the same whichever one is picked.
+    - **Resize counter**: `window-move-resize` (field 6) and `window-resized` (field 4) end with
+      a per-window counter, which `XpraWindow.resize_counter` keeps and `window-configure` echoes
+      as `resize-counter`. A configure carrying an older counter than the latest one sent was
+      sent before we saw the application's own move, so the server ignores its geometry
+      (`is_stale_configure`, xpra `server/source/window.py`) instead of undoing that move.
+      **It starts at 1, not 0**: 1 is the geometry of the `window-create` itself, and 0 tells the
+      server that the client does not use counters at all, so none of its configures are ever
+      stale. Verified against upstream main by freezing the client (`kill -STOP`), moving its
+      local window and the remote one, then resuming it: the server logs `resize counter 1 is out
+      of date` and the application's position stays. A 7.x server reads the key but never
+      increments its own counter, so nothing changes there. Not sent with pointer events: the
+      server only reads it there alongside `window-position`, which this client does not send.
     - **Window metadata**: `metadata.supported` is limited to the properties this backend applies:
       title, decorations, fullscreen, maximized/iconic state, above/below level, size
       constraints, attention-requested (an informational `request_user_attention`, never for an
@@ -836,6 +848,11 @@ Pages site, since only `docs/` is published.
   `[build-dependencies]` — Cargo resolves target-specific build-deps against the host too. A failed resource
   compile only warns; `tray.rs` then falls back to `IDI_APPLICATION`. The manifest asks for the same DPI
   awareness winit sets programmatically (`become_dpi_aware`), so embedding it changes no behaviour.
+- **`turbojpeg`'s `require-simd` default feature is only on for x86, x86_64 and aarch64** (`Cargo.toml`, a
+  target-specific dependency entry that cargo unions with the plain one). It passes `-DREQUIRE_SIMD=ON` to the
+  vendored libjpeg-turbo build, which makes cmake fail outright on an architecture with no SIMD code (riscv64,
+  s390x, armel - the Debian trixie riscv64 build hit exactly that) instead of falling back to plain C. Keeping it
+  where SIMD exists means a release build with `nasm` missing still fails loudly rather than shipping a slow decoder.
 - **Do not enable `libwebp-sys`'s `sse41` / `avx2` features.** They look like free speed and are neither free nor
   speed. `libwebp-sys`' `build.rs` puts `-msse4.1`/`-mavx2` on the *whole* `cc::Build` — every vendored `.c` file,
   unlike libwebp's own CMake, which applies them per-file precisely so that the generic and SSE2 paths stay
