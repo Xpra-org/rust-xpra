@@ -211,23 +211,42 @@ pub fn connect<S: CloneableStream>(mut stream: S, host: &str, path: &str) -> Res
     trace!("websocket handshake response: {:?}", response_str);
     let mut lines = response_str.split("\r\n");
     let status_line = lines.next().unwrap_or("");
+    let headers: Vec<(&str, &str)> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(k, v)| (k.trim(), v.trim()))
+        .collect();
+    let header = |name: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| *v);
     if !status_line.contains(" 101 ") {
-        return Err(format!("unexpected websocket handshake response: {status_line:?}"));
+        let why = refusal(&mut stream, header("content-type"), header("content-length"));
+        return Err(format!("unexpected websocket handshake response: {status_line:?}{why}"));
     }
-    let mut accept_header = None;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("sec-websocket-accept") {
-                accept_header = Some(v.trim().to_string());
-            }
-        }
-    }
+    let accept_header = header("sec-websocket-accept");
     let expected = accept_key(&key);
     match &accept_header {
         Some(accept) if *accept == expected => {}
         other => return Err(format!("invalid Sec-WebSocket-Accept: got {other:?}, expected {expected:?}")),
     }
     Ok(WebSocketStream { stream, read_buf: Vec::new(), read_pos: 0 })
+}
+
+// What a server that refused the upgrade had to say about it, as ": <first line>": only a
+// plain text body, since an html error page says nothing its status line does not, and only one
+// whose length is known, so that this never waits for more than the server sent.
+fn refusal<S: Read>(stream: &mut S, content_type: Option<&str>, content_length: Option<&str>) -> String {
+    const LIMIT: usize = 1024;
+    let is_text = content_type.is_some_and(|t| t.to_ascii_lowercase().starts_with("text/plain"));
+    let length = content_length.and_then(|l| l.parse::<usize>().ok()).unwrap_or(0).min(LIMIT);
+    if !is_text || length == 0 {
+        return String::new();
+    }
+    let mut body = vec![0u8; length];
+    if stream.read_exact(&mut body).is_err() {
+        return String::new();
+    }
+    match String::from_utf8_lossy(&body).lines().map(str::trim).find(|line| !line.is_empty()) {
+        Some(line) => format!(": {line}"),
+        None => String::new(),
+    }
 }
 
 fn accept_key(client_key: &str) -> String {
@@ -450,6 +469,35 @@ mod tests {
         // a plain http server on the port, or an xpra server without websocket support
         let response = b"HTTP/1.1 404 Not Found\r\n\r\n".to_vec();
         assert!(connect(Fake::new(response), "server:10000", "/").is_err());
+    }
+
+    fn refused(response: &str) -> String {
+        match connect(Fake::new(response.as_bytes().to_vec()), "server:10000", "/") {
+            Ok(_) => panic!("{response:?} was accepted"),
+            Err(error) => error,
+        }
+    }
+
+    #[test]
+    fn a_refusal_in_plain_text_is_quoted() {
+        // the reason is often only in the body: a relay with nothing behind it any more
+        let error = refused("HTTP/1.1 502 Bad Gateway\r\ncontent-type: text/plain; charset=utf-8\r\n\
+                             content-length: 29\r\n\r\nthe session is gone\nand more\n");
+        assert!(error.ends_with("\"HTTP/1.1 502 Bad Gateway\": the session is gone"), "{error}");
+    }
+
+    #[test]
+    fn a_refusal_that_cannot_be_quoted_still_names_the_status() {
+        for response in [
+            "HTTP/1.0 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: 6\r\n\r\n<html>",
+            // no length: reading on could block for as long as the server keeps the connection
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\n\r\nbusy",
+            // shorter than announced
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 99\r\n\r\nbusy",
+        ] {
+            let error = refused(response);
+            assert!(error.ends_with("503 Service Unavailable\""), "{error}");
+        }
     }
 
     #[test]
