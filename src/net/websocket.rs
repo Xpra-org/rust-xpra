@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose;
-use log::trace;
+use log::{debug, trace};
 
 use super::sha1::sha1;
 use super::tls::SharedTlsStream;
@@ -226,12 +226,15 @@ pub fn connect<S: CloneableStream>(mut stream: S, host: &str, path: &str) -> Res
         Some(accept) if *accept == expected => {}
         other => return Err(format!("invalid Sec-WebSocket-Accept: got {other:?}, expected {expected:?}")),
     }
+    debug!("websocket handshake with {host:?} done");
     Ok(WebSocketStream { stream, read_buf: Vec::new(), read_pos: 0 })
 }
 
 // What a server that refused the upgrade had to say about it, as ": <first line>": only a
 // plain text body, since an html error page says nothing its status line does not, and only one
-// whose length is known, so that this never waits for more than the server sent.
+// whose length is known. Reading stops at the end of that line, so that this never waits for the
+// rest of a body that was announced but not sent. The control characters are left out: the
+// message ends up in a terminal.
 fn refusal<S: Read>(stream: &mut S, content_type: Option<&str>, content_length: Option<&str>) -> String {
     const LIMIT: usize = 1024;
     let is_text = content_type.is_some_and(|t| t.to_ascii_lowercase().starts_with("text/plain"));
@@ -239,14 +242,16 @@ fn refusal<S: Read>(stream: &mut S, content_type: Option<&str>, content_length: 
     if !is_text || length == 0 {
         return String::new();
     }
-    let mut body = vec![0u8; length];
-    if stream.read_exact(&mut body).is_err() {
-        return String::new();
+    let mut body = Vec::new();
+    let mut byte = [0u8; 1];
+    while body.len() < length && stream.read_exact(&mut byte).is_ok() {
+        if byte[0] == b'\n' && !body.trim_ascii().is_empty() {
+            break;
+        }
+        body.push(byte[0]);
     }
-    match String::from_utf8_lossy(&body).lines().map(str::trim).find(|line| !line.is_empty()) {
-        Some(line) => format!(": {line}"),
-        None => String::new(),
-    }
+    let line = String::from_utf8_lossy(&body).trim().replace(char::is_control, "");
+    if line.is_empty() { line } else { format!(": {line}") }
 }
 
 fn accept_key(client_key: &str) -> String {
@@ -290,7 +295,9 @@ fn random_bytes8() -> [u8; 8] {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::net::TcpListener;
     use std::rc::Rc;
+    use std::time::{Duration, Instant};
 
     // An in-memory peer: `input` is what the server sends us, `output` collects what we send it.
     // With `handshake` set it answers the upgrade request instead, which it can only do once it
@@ -487,13 +494,37 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_is_quoted_without_waiting_for_the_rest_of_its_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        // only so that a regression fails instead of hanging the tests
+        let timeout = Duration::from_secs(5);
+        client.set_read_timeout(Some(timeout)).unwrap();
+        // the server announces more than it sends, and keeps the connection open
+        let (mut server, _) = listener.accept().unwrap();
+        server.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\n\
+                           Content-Length: 99\r\n\r\nbusy\n").unwrap();
+        let start = Instant::now();
+        let error = connect(client, "server:10000", "/").err().unwrap();
+        assert!(error.ends_with("503 Service Unavailable\": busy"), "{error}");
+        assert!(start.elapsed() < timeout, "waited for {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_refusal_cannot_send_control_characters_to_the_terminal() {
+        let error = refused("HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\
+                             Content-Length: 15\r\n\r\n\x1b[2Jno\rentry\x07\r\n");
+        assert!(error.ends_with("403 Forbidden\": [2Jnoentry"), "{error:?}");
+    }
+
+    #[test]
     fn a_refusal_that_cannot_be_quoted_still_names_the_status() {
         for response in [
             "HTTP/1.0 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: 6\r\n\r\n<html>",
             // no length: reading on could block for as long as the server keeps the connection
             "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\n\r\nbusy",
-            // shorter than announced
-            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 99\r\n\r\nbusy",
+            // nothing sent of what was announced
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 99\r\n\r\n",
         ] {
             let error = refused(response);
             assert!(error.ends_with("503 Service Unavailable\""), "{error}");
