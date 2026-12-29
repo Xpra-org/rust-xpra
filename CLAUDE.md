@@ -8,7 +8,7 @@ For version updates, follow the complete checklist in [AGENTS.md](AGENTS.md).
 
 Proof-of-concept [Xpra](https://xpra.org/) client written in Rust, for MS Windows and Linux (X11 and Wayland).
 Not usable yet: `tcp`/`ssl`/`ws`/`wss` connections (`ssl`/`wss` verify certificates against the system trust
-store, with `--ssl-insecure` to opt out; there is still no way to trust a private CA — see
+store, or with `--verify-tls` against a given certificate, or not at all — see
 `README.md`), plus `ssh` (via a subprocess); no server/audio/clipboard support. Password
 authentication *is* supported (the `hmac+sha256` challenge digest only — see the `challenge` flow below and
 `README.md`). See `README.md` for known Linux/Wayland limitations (window positioning, override-redirect, NumLock
@@ -92,11 +92,13 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
   - `net/tls.rs`: `ssl://`/`wss://`, via `native-tls` (OpenSSL/Schannel/Security.framework) rather than a
     hand-rolled implementation — unlike WebSocket masking, TLS encryption is a real security boundary.
     The certificate chain and the hostname **are verified** against the platform trust store, which is what
-    `native-tls` does with no configuration at all; `--ssl-insecure` turns both off
-    (`danger_accept_invalid_certs`/`danger_accept_invalid_hostnames`), mirroring the go client's flag of the same
-    name, and `main::connect` rejects that flag on a target that is not `ssl://`/`wss://`. There is still no way
-    to trust a private CA, so that flag is the only escape hatch for the self-signed certificates xpra servers
-    commonly use; see `README.md`. `SharedTlsStream` wraps the single
+    `native-tls` does with no configuration at all. `--verify-tls` (`tls::Verify`) changes that, and
+    `main::connect` rejects it on a target that is not `ssl://`/`wss://`: `=PATH` trusts the certificates in that
+    file **instead of** the platform's (`disable_built_in_roots`), for a private CA or a self-signed certificate,
+    and still verifies the hostname; `=false` turns both checks off
+    (`danger_accept_invalid_certs`/`danger_accept_invalid_hostnames`). The file is read while parsing the command
+    line. It is PEM, or DER if it is not UTF-8: `Certificate::stack_from_pem` must not see the latter, since it
+    panics on Windows. `SharedTlsStream` wraps the single
     `TlsStream` in an `Arc<Mutex<_>>` so the reader thread and the UI thread (writer) can share it — a single TLS
     session isn't safe for concurrent use by two threads (see xpra's own `SSLSocketConnection`, which hits the
     same OpenSSL issue). The socket is put in **true non-blocking mode**, not a read *timeout* on an otherwise-

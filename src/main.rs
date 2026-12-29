@@ -76,15 +76,15 @@ Targets:
   /ABSOLUTE/PATH                      shorthand for socket:///ABSOLUTE/PATH (Unix only)
 
 ssl:// and wss:// verify the server's certificate chain and hostname against the
-system trust store. There is no way to trust a private CA yet, so a self-signed
-certificate needs --ssl-insecure.
+system trust store, or against the certificate given with --verify-tls.
 
 Options:
   -h, --help                          show this help and exit
       --version                       show the version and exit
   -v, -vv                             log debug, or trace, instead of just info
-      --ssl-insecure                  connect to an ssl:// or wss:// server without
-                                      verifying its certificate or hostname
+      --verify-tls=PATH               verify an ssl:// or wss:// server against the
+                                      certificates in this file, not the system's
+      --verify-tls=false              verify neither its certificate nor its hostname
       --remote-xpra=PATH              the xpra to run on the remote host of an ssh://
                                       target, when it is not on the login shell's PATH
       --ssh=COMMAND                   the ssh to run for an ssh:// target, with its own
@@ -122,9 +122,9 @@ fn program_name(args: &[String]) -> &str {
 struct Options {
     // the target as the user typed it; `None` means the connection dialog collects one instead.
     target: Option<String>,
-    // `--ssl-insecure`: connect to an `ssl://`/`wss://` server without verifying its certificate
-    // chain or hostname. Off by default - see net::tls.
-    ssl_insecure: bool,
+    // `--verify-tls=PATH` or `=false`: what the certificate and hostname of an `ssl://`/`wss://`
+    // server are verified against. The system trust store by default - see net::tls.
+    verify_tls: tls::Verify,
     // `--remote-xpra=PATH`: the xpra to run on the far end of an `ssh://` target, for a server
     // that is not on the remote login shell's PATH; `--ssh=COMMAND`: the ssh to run, with its
     // own options - see net::ssh.
@@ -140,7 +140,10 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         match arg.as_str() {
             // dealt with before this runs, but they are still valid arguments:
             "-h" | "--help" | "--version" | "-v" | "-vv" => {}
-            "--ssl-insecure" => options.ssl_insecure = true,
+            _ if arg.starts_with("--verify-tls=") => {
+                options.verify_tls = tls::Verify::parse(&arg["--verify-tls=".len()..])
+                    .map_err(|e| format!("--verify-tls: {e}"))?;
+            }
             _ if arg.starts_with("--remote-xpra=") => {
                 let path = arg["--remote-xpra=".len()..].to_string();
                 if path.is_empty() {
@@ -186,7 +189,7 @@ fn run(log_sink: LogSink) -> ExitCode {
             return ExitCode::ArgumentMismatch;
         }
     };
-    let ssl_insecure = options.ssl_insecure;
+    let verify_tls = options.verify_tls.clone();
     let ssh_settings = options.ssh.clone();
     // with a target on the command line we connect before doing anything else, so that a bad
     // address is reported (and exited on) without ever opening a window. With no argument, the
@@ -201,7 +204,7 @@ fn run(log_sink: LogSink) -> ExitCode {
                     return ExitCode::ArgumentMismatch;
                 }
             };
-            match connect(&target, ssl_insecure, &ssh_settings) {
+            match connect(&target, &verify_tls, &ssh_settings) {
                 Ok(connection) => Some((connection, target_str.clone())),
                 Err((exit_code, message)) => {
                     error!("{}", message);
@@ -233,7 +236,7 @@ fn run(log_sink: LogSink) -> ExitCode {
     // does, rather than killing the process under a live connection - see client/signals.rs.
     signals::install(proxy.clone());
 
-    let mut app = App::new(proxy, decode_tx, log_sink, mmap, ssl_insecure, ssh_settings);
+    let mut app = App::new(proxy, decode_tx, log_sink, mmap, verify_tls, ssh_settings);
     if let Some((connection, target)) = session {
         // args[1] as typed, rather than the parsed target: it is what the user will recognise in
         // the system tray's tooltip and menu header (see client/tray.rs).
@@ -265,9 +268,9 @@ struct App {
     // process and shared with the decode thread. It depends on nothing but its own size, so it is
     // ready before we know whether the target came from the command line or from the dialog.
     mmap: Option<Arc<MmapArea>>,
-    // `--ssl-insecure`, applied to whatever the dialog ends up connecting to (the flag is given
+    // `--verify-tls`, applied to whatever the dialog ends up connecting to (the option is given
     // before the protocol is picked, so `connect` is what rejects it on a non-TLS target).
-    ssl_insecure: bool,
+    verify_tls: tls::Verify,
     // `--remote-xpra` and `--ssh`, the same way: the dialog can pick `ssh`, and `connect` rejects
     // them on a target that is not one.
     ssh_settings: ssh::Settings,
@@ -292,7 +295,7 @@ const CONNECT_RESULT: &str = "connect-result";
 
 impl App {
     fn new(proxy: EventLoopProxy<Packet>, decode_sender: Sender<Packet>, log_sink: LogSink,
-           mmap: Option<Arc<MmapArea>>, ssl_insecure: bool, ssh_settings: ssh::Settings) -> Self {
+           mmap: Option<Arc<MmapArea>>, verify_tls: tls::Verify, ssh_settings: ssh::Settings) -> Self {
         App {
             state: AppState::Prompt(None),
             context: None,
@@ -300,7 +303,7 @@ impl App {
             decode_sender,
             log_sink,
             mmap,
-            ssl_insecure,
+            verify_tls,
             ssh_settings,
             pending: None,
             connect_rx: None,
@@ -439,10 +442,10 @@ impl App {
         self.connect_rx = Some(rx);
         self.pending = Some(details);
         let proxy = self.proxy.clone();
-        let ssl_insecure = self.ssl_insecure;
+        let verify_tls = self.verify_tls.clone();
         let ssh_settings = self.ssh_settings.clone();
         thread::Builder::new().name("connect".to_string()).spawn(move || {
-            let _ = tx.send(connect(&target, ssl_insecure, &ssh_settings));
+            let _ = tx.send(connect(&target, &verify_tls, &ssh_settings));
             let _ = proxy.send_event(client_packet(CONNECT_RESULT, ""));
         }).unwrap();
     }
@@ -531,14 +534,14 @@ fn tcp_connect(address: &str) -> Result<TcpStream, String> {
 
 // Failures here mean we never had a session at all, so they map to the "failed to connect"
 // family of exit codes rather than `ConnectionLost`.
-fn connect(target: &Target, ssl_insecure: bool, ssh_settings: &ssh::Settings)
+fn connect(target: &Target, verify_tls: &tls::Verify, ssh_settings: &ssh::Settings)
            -> Result<Connection, (ExitCode, String)> {
     // there is nothing to skip verifying on a connection that has no certificate: say so rather
     // than let the option pass unnoticed. The dialog reports this the same way it reports a bad
     // host, since the protocol is only picked once the flag has already been given.
-    if ssl_insecure && !matches!(target.scheme, Scheme::Tls | Scheme::WebSocketTls) {
+    if !matches!(verify_tls, tls::Verify::System) && !matches!(target.scheme, Scheme::Tls | Scheme::WebSocketTls) {
         return Err((ExitCode::ArgumentMismatch,
-                    "--ssl-insecure only applies to ssl:// and wss:// connections".to_string()));
+                    "--verify-tls only applies to ssl:// and wss:// connections".to_string()));
     }
     // likewise: only the ssh transport runs ssh, or anything on the remote host.
     if ssh_settings.is_set() && target.scheme != Scheme::Ssh {
@@ -548,10 +551,13 @@ fn connect(target: &Target, ssl_insecure: bool, ssh_settings: &ssh::Settings)
     let tcp_connect = || tcp_connect(&target.address).map_err(|e| (ExitCode::ConnectionFailed, e));
     let tls_connect = |stream| {
         let host = host_only(&target.address);
-        tls::connect(stream, host, ssl_insecure).inspect(|_| debug!("tls handshake with {host:?} done")).map_err(|e| {
-            // a self-signed certificate is the likely cause on an xpra server, and there is no way
-            // to trust a private CA yet, so point at the one option that gets past it.
-            let hint = if ssl_insecure { "" } else { " (--ssl-insecure skips verification)" };
+        tls::connect(stream, host, verify_tls).inspect(|_| debug!("tls handshake with {host:?} done")).map_err(|e| {
+            // a private CA or a self-signed certificate is the likely cause on an xpra server, so
+            // point at the option that trusts one.
+            let hint = match verify_tls {
+                tls::Verify::System => " (--verify-tls=PATH trusts the certificate in a file)",
+                _ => "",
+            };
             (ExitCode::SslFailure, format!("tls handshake with {host:?} failed: {e}{hint}"))
         })
     };
@@ -617,12 +623,12 @@ mod tests {
     #[test]
     fn options_and_target_come_in_either_order() {
         for args in [
-            ["--ssl-insecure", "ssl://example.com:10000/"],
-            ["ssl://example.com:10000/", "--ssl-insecure"],
+            ["--verify-tls=false", "ssl://example.com:10000/"],
+            ["ssl://example.com:10000/", "--verify-tls=false"],
         ] {
             let options = parse(&args).unwrap();
             assert_eq!(options.target.as_deref(), Some("ssl://example.com:10000/"));
-            assert!(options.ssl_insecure);
+            assert!(matches!(options.verify_tls, tls::Verify::Off));
         }
     }
 
@@ -630,23 +636,24 @@ mod tests {
     fn no_arguments_means_the_dialog_and_verified_certificates() {
         let options = parse(&[]).unwrap();
         assert_eq!(options.target, None);
-        assert!(!options.ssl_insecure);
+        assert!(matches!(options.verify_tls, tls::Verify::System));
     }
 
     #[test]
     fn a_target_alone_verifies_certificates() {
         let options = parse(&["wss://example.com:10000/"]).unwrap();
-        assert!(!options.ssl_insecure);
+        assert!(matches!(options.verify_tls, tls::Verify::System));
     }
 
     // a mistyped option must never be taken for a hostname to connect to:
     #[test]
     fn misspelled_options_are_rejected() {
-        assert!(parse(&["-ssl-insecure"]).is_err());
-        assert!(parse(&["--ssl_insecure"]).is_err());
-        assert!(parse(&["--ssl-insecure=yes"]).is_err());
+        assert!(parse(&["-verify-tls=false"]).is_err());
+        assert!(parse(&["--verify_tls=false"]).is_err());
+        assert!(parse(&["--verify-tls"]).is_err());
+        assert!(parse(&["--verify-tls=no/such/file.pem"]).is_err());
         assert!(parse(&["--insecure"]).is_err());
-        assert!(parse(&["tcp://example.com:10000/", "-ssl-insecure"]).is_err());
+        assert!(parse(&["tcp://example.com:10000/", "-verify-tls=false"]).is_err());
     }
 
     #[test]
@@ -675,10 +682,10 @@ mod tests {
     }
 
     #[test]
-    fn ssl_insecure_is_rejected_for_socket_targets() {
+    fn verify_tls_is_rejected_for_socket_targets() {
         let target = parse_target("socket:///tmp/xpra-test.sock").unwrap();
-        let error = match connect(&target, true, &ssh::Settings::default()) {
-            Ok(_) => panic!("socket target unexpectedly accepted --ssl-insecure"),
+        let error = match connect(&target, &tls::Verify::Off, &ssh::Settings::default()) {
+            Ok(_) => panic!("socket target unexpectedly accepted --verify-tls"),
             Err(error) => error,
         };
         assert_eq!(error.0, ExitCode::ArgumentMismatch);
@@ -691,7 +698,7 @@ mod tests {
     fn remote_xpra_is_rejected_for_targets_that_run_nothing_remotely() {
         let target = parse_target("tcp://example.com:10000/").unwrap();
         let settings = ssh::Settings { remote_xpra: Some("/opt/xpra/bin/xpra".into()), ..Default::default() };
-        let error = match connect(&target, false, &settings) {
+        let error = match connect(&target, &tls::Verify::System, &settings) {
             Ok(_) => panic!("tcp target unexpectedly accepted --remote-xpra"),
             Err(error) => error,
         };
@@ -721,7 +728,7 @@ mod tests {
     fn the_ssh_command_is_rejected_for_targets_that_run_no_ssh() {
         let target = parse_target("tcp://example.com:10000/").unwrap();
         let settings = ssh::Settings { command: Some(vec!["ssh".into()]), ..Default::default() };
-        let error = match connect(&target, false, &settings) {
+        let error = match connect(&target, &tls::Verify::System, &settings) {
             Ok(_) => panic!("tcp target unexpectedly accepted --ssh"),
             Err(error) => error,
         };
@@ -751,7 +758,7 @@ mod tests {
         ));
         let listener = UnixListener::bind(&socket_path).unwrap();
         let target = parse_target(socket_path.to_str().unwrap()).unwrap();
-        let mut connection = connect(&target, false, &ssh::Settings::default()).unwrap();
+        let mut connection = connect(&target, &tls::Verify::System, &ssh::Settings::default()).unwrap();
         let (mut server, _) = listener.accept().unwrap();
 
         connection.write_all(b"client to server").unwrap();
@@ -776,7 +783,7 @@ mod tests {
     #[test]
     fn socket_target_reports_platform_support_error() {
         let target = parse_target("socket:///tmp/xpra-test.sock").unwrap();
-        let (code, message) = match connect(&target, false, &ssh::Settings::default()) {
+        let (code, message) = match connect(&target, &tls::Verify::System, &ssh::Settings::default()) {
             Ok(_) => panic!("socket target unexpectedly connected on a non-Unix platform"),
             Err(error) => error,
         };
