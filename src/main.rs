@@ -1,7 +1,7 @@
 extern crate alloc;
 
 use std::env;
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -68,8 +68,8 @@ Targets:
   HOST:PORT                           plain tcp, the same as tcp://HOST:PORT/
   tcp://HOST:PORT/                    plain tcp
   ssl://HOST:PORT/                    tcp with TLS
-  ws://HOST:PORT/                     websocket over http
-  wss://HOST:PORT/                    websocket over https
+  ws://HOST[:PORT]/                   websocket over http (port 80 by default)
+  wss://HOST[:PORT]/                  websocket over https (port 443 by default)
   ssh://[USER@]HOST[:PORT]/[DISPLAY]  tunnel through the system 'ssh' (port 22 by default,
                                       see --remote-xpra)
   socket:///ABSOLUTE/PATH             Unix-domain socket (Unix only)
@@ -516,6 +516,19 @@ impl ApplicationHandler<Packet> for App {
 }
 
 
+// Resolving the name and connecting are reported apart: the first points at DNS (or a typo), the
+// second at a firewall, a proxy or a server that is not running.
+fn tcp_connect(address: &str) -> Result<TcpStream, String> {
+    let addresses: Vec<SocketAddr> = address.to_socket_addrs()
+        .map_err(|e| format!("failed to resolve {address:?}: {e}"))?
+        .collect();
+    debug!("{address:?} resolves to {addresses:?}");
+    let stream = TcpStream::connect(&addresses[..])
+        .map_err(|e| format!("failed to connect to {address:?} {addresses:?}: {e}"))?;
+    debug!("connected to {address:?}");
+    Ok(stream)
+}
+
 // Failures here mean we never had a session at all, so they map to the "failed to connect"
 // family of exit codes rather than `ConnectionLost`.
 fn connect(target: &Target, ssl_insecure: bool, ssh_settings: &ssh::Settings)
@@ -532,17 +545,14 @@ fn connect(target: &Target, ssl_insecure: bool, ssh_settings: &ssh::Settings)
         let option = if ssh_settings.command.is_some() { "--ssh" } else { "--remote-xpra" };
         return Err((ExitCode::ArgumentMismatch, format!("{option} only applies to ssh:// connections")));
     }
-    let tcp_connect = || {
-        TcpStream::connect(&target.address).map_err(|e| {
-            (ExitCode::ConnectionFailed, format!("failed to connect to {:?}: {}", target.address, e))
-        })
-    };
+    let tcp_connect = || tcp_connect(&target.address).map_err(|e| (ExitCode::ConnectionFailed, e));
     let tls_connect = |stream| {
-        tls::connect(stream, host_only(&target.address), ssl_insecure).map_err(|e| {
+        let host = host_only(&target.address);
+        tls::connect(stream, host, ssl_insecure).inspect(|_| debug!("tls handshake with {host:?} done")).map_err(|e| {
             // a self-signed certificate is the likely cause on an xpra server, and there is no way
             // to trust a private CA yet, so point at the one option that gets past it.
             let hint = if ssl_insecure { "" } else { " (--ssl-insecure skips verification)" };
-            (ExitCode::SslFailure, format!("tls handshake failed: {}{}", e, hint))
+            (ExitCode::SslFailure, format!("tls handshake with {host:?} failed: {e}{hint}"))
         })
     };
     // the websocket handshake is generic over the underlying stream (tcp or tls), so it can't
@@ -552,12 +562,12 @@ fn connect(target: &Target, ssl_insecure: bool, ssh_settings: &ssh::Settings)
         Scheme::Tcp => Ok(Connection::Tcp(tcp_connect()?)),
         Scheme::Tls => Ok(Connection::Tls(tls_connect(tcp_connect()?)?)),
         Scheme::WebSocket => {
-            let ws = websocket::connect(tcp_connect()?, &target.address, &target.path).map_err(ws_error)?;
+            let ws = websocket::connect(tcp_connect()?, target.http_host(), &target.path).map_err(ws_error)?;
             Ok(Connection::WebSocket(ws))
         }
         Scheme::WebSocketTls => {
             let tls_stream = tls_connect(tcp_connect()?)?;
-            let ws = websocket::connect(tls_stream, &target.address, &target.path).map_err(ws_error)?;
+            let ws = websocket::connect(tls_stream, target.http_host(), &target.path).map_err(ws_error)?;
             Ok(Connection::WebSocketTls(ws))
         }
         Scheme::Ssh => {

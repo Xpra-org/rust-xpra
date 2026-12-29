@@ -142,11 +142,11 @@ is given (see
 .B LIMITATIONS
 below).
 .TP
-.BI ws:// HOST : PORT /
-The xpra WebSocket transport over plain HTTP.
+.BI ws:// HOST [: PORT ]/
+The xpra WebSocket transport over plain HTTP, on port 80 by default.
 .TP
-.BI wss:// HOST : PORT /
-The xpra WebSocket transport over HTTPS. Certificates are verified, and
+.BI wss:// HOST [: PORT ]/
+The xpra WebSocket transport over HTTPS, on port 443 by default. Certificates are verified, and
 .B \-\-ssl\-insecure
 applies, as with
 .BR ssl .
@@ -190,12 +190,15 @@ lookup or xpra socket\-directory discovery. Relative paths and Linux
 abstract\-namespace sockets are not supported. Socket targets are available only
 on the command line, not in the connection dialog.
 .PP
-Any other protocol is rejected. A port is required for every scheme except
-.B ssh
+Any other protocol is rejected. A port is required for
+.B tcp
 and
-.BR socket ;
-.BR ssh ,
-which defaults to 22. For
+.BR ssl ;
+.BR ws ,
+.B wss
+and
+.B ssh
+default to 80, 443 and 22. For
 .B ssh
 the path component is the xpra display number (for example
 .BR ssh://server/100 );

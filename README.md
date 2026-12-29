@@ -122,8 +122,8 @@ cargo build
 ./target/debug/xpra HOST:PORT
 ./target/debug/xpra tcp://HOST:PORT/
 ./target/debug/xpra ssl://HOST:PORT/
-./target/debug/xpra ws://HOST:PORT/
-./target/debug/xpra wss://HOST:PORT/
+./target/debug/xpra ws://HOST[:PORT]/   # port 80 by default
+./target/debug/xpra wss://HOST[:PORT]/  # port 443 by default
 ./target/debug/xpra ssh://[USER@]HOST[:PORT]/[DISPLAY]
 ./target/debug/xpra socket:///run/user/1000/xpra/10   # Unix only
 ./target/debug/xpra /run/user/1000/xpra/10            # equivalent shorthand
