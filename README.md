@@ -10,7 +10,7 @@ It builds on MS Windows, Linux (X11 and Wayland) and macOS.
 
 It supports `tcp`/`ssl`/`ws`/`wss` connections, plus `ssh` (via a subprocess, see below) and direct Unix-domain
 socket connections on Unix platforms. `ssl`/`wss` verify the server's certificate against the system trust
-store, unless `--ssl-insecure` says otherwise. Password authentication is supported (HMAC digest challenges —
+store, unless `--verify-tls` says otherwise. Password authentication is supported (HMAC digest challenges —
 see [Authentication](#authentication) below).
 
 It requires an **xpra 7.0 or later** server, and is tested against 7.0 and 8.0. The packets it sends would
@@ -127,7 +127,8 @@ cargo build
 ./target/debug/xpra ssh://[USER@]HOST[:PORT]/[DISPLAY]
 ./target/debug/xpra socket:///run/user/1000/xpra/10   # Unix only
 ./target/debug/xpra /run/user/1000/xpra/10            # equivalent shorthand
-./target/debug/xpra --ssl-insecure ssl://HOST:PORT/   # skip certificate verification
+./target/debug/xpra --verify-tls=ca.pem ssl://HOST:PORT/   # trust the certificates in this file
+./target/debug/xpra --verify-tls=false ssl://HOST:PORT/    # skip certificate verification
 ./target/debug/xpra --remote-xpra=/opt/xpra/bin/xpra ssh://HOST/10   # remote xpra off PATH
 ./target/debug/xpra "--ssh=ssh '-oProxyCommand=relay %h %p'" ssh://HOST/10   # ssh with its own options
 ./target/debug/xpra --help          # or -h: the same list, plus the environment variables
@@ -164,16 +165,17 @@ appear in the no-argument connection dialog. They are unavailable on Windows.
 websocket crate and its dependencies. `ssl`/`wss` use [`native-tls`](https://docs.rs/native-tls) (OpenSSL on
 Linux, Schannel on Windows, Security.framework on macOS) rather than a hand-rolled implementation, since TLS
 encryption (unlike WebSocket masking) is a real security boundary. The server's certificate chain **and** its
-hostname are verified against the system trust store; `--ssl-insecure` turns both checks off, for the
-self-signed certificates xpra servers commonly use on local and test setups:
+hostname are verified against the system trust store. `--verify-tls=PATH` verifies them against the certificates
+in that file (PEM, or a single DER one) instead: a private CA's, or the server's own when it is self-signed, as
+they commonly are on local and test setups. The system's certificates are then not trusted, and the hostname
+still has to match:
 
 ```shell
-./target/debug/xpra --ssl-insecure ssl://HOST:PORT/
+./target/debug/xpra --verify-tls=ca.pem ssl://HOST:PORT/
 ```
 
-A connection made with `--ssl-insecure` is encrypted but not authenticated, and so is open to interception —
-it is no better than `tcp://` against an active attacker. There is no way to trust a private CA yet, so that
-flag is currently the only way to reach a server whose certificate the system does not already trust.
+`--verify-tls=false` turns both checks off. Such a connection is encrypted but not authenticated, and so is open
+to interception — it is no better than `tcp://` against an active attacker.
 
 `ssh` shells out to the system `ssh` binary and uses its stdin/stdout pipes as the byte stream (no SSH library
 dependency), running `xpra _proxy [DISPLAY]` on the remote end — the same mechanism xpra's own client uses to

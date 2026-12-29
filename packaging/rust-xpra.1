@@ -114,16 +114,19 @@ the python client's
 a backslash is an ordinary character, so a Windows path needs no escaping. Using this
 option with any other kind of target is an error.
 .TP
-.B \-\-ssl\-insecure
-Connect to an
+.BI \-\-verify\-tls= PATH
+Verify an
 .B ssl://
 or
 .B wss://
-server without verifying its certificate chain or its host name. Certificates are
-verified against the system trust store by default; this option turns both checks
-off, which is what a server using a self\-signed certificate needs. The connection
-is then encrypted but not authenticated, and so open to interception. Using this
-option with any other kind of target is an error.
+server against the certificates in this file, PEM or a single DER one, instead of the
+system trust store: that of a private certificate authority, or the server's own when
+it is self\-signed. The host name still has to match. Using this option with any other
+kind of target is an error.
+.TP
+.B \-\-verify\-tls=false
+Verify neither the certificate chain nor the host name. The connection is then
+encrypted but not authenticated, and so open to interception.
 .SH CONNECTION TARGET
 The target is a bare
 .IR HOST : PORT ,
@@ -137,17 +140,15 @@ Plain, unencrypted TCP.
 .BI ssl:// HOST : PORT /
 TCP with TLS. The certificate and host name are verified against the system trust
 store unless
-.B \-\-ssl\-insecure
-is given (see
-.B LIMITATIONS
-below).
+.B \-\-verify\-tls
+is given.
 .TP
 .BI ws:// HOST [: PORT ]/
 The xpra WebSocket transport over plain HTTP, on port 80 by default.
 .TP
 .BI wss:// HOST [: PORT ]/
 The xpra WebSocket transport over HTTPS, on port 443 by default. Certificates are verified, and
-.B \-\-ssl\-insecure
+.B \-\-verify\-tls
 applies, as with
 .BR ssl .
 .TP
@@ -419,18 +420,6 @@ Authentication failed \- usually a wrong password.
 .B 34
 The command line was invalid.
 .SH LIMITATIONS
-.B There is no way to trust a private certificate authority.
-.B ssl
-and
-.B wss
-connections are verified against the system trust store, so a server whose
-certificate is self\-signed, or issued by a CA the system does not already know,
-can only be reached with
-.BR \-\-ssl\-insecure ,
-which skips verification entirely rather than trusting that one certificate. Such
-a connection is encrypted but not authenticated, and is therefore open to
-interception.
-.PP
 Under a native Wayland session, the Wayland protocol does not let a client query or
 set its absolute position on the desktop, and has no equivalent of X11's
 override\-redirect windows. As a result: the server's tooltips, menus and
