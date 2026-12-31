@@ -59,7 +59,7 @@ const WM_DISCONNECT: u32 = WM_APP + 2;
 const TRAY_ICON_ID: u32 = 1;
 const IDM_DISCONNECT: usize = 1;
 // The icon resource id embedded by build.rs (`set_icon_with_id(.., "1")`).
-const ICON_RESOURCE_ID: usize = 1;
+pub const ICON_RESOURCE_ID: usize = 1;
 
 // Everything the window procedure needs. Boxed and hung off the window's GWLP_USERDATA, since a
 // window procedure is a plain `extern "system" fn` with nowhere else to keep state.

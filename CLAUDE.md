@@ -502,7 +502,7 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
       (env path) or without it (pinentry / dialog path) and confirm `startup complete!`.
   - `auth_dialog.rs`: the built-in password prompt (`AuthDialog`) used when there is no
     `XPRA_PASSWORD` and no `pinentry` — a plain `winit`+`softbuffer` window drawn like `XpraWindow` but
-    self-contained: it collects a password (echoing only `*`) and reports `Submit`/`Cancel` to `client.rs`, which
+    self-contained: it collects a password (echoing only `●`) and reports `Submit`/`Cancel` to `client.rs`, which
     routes its events in `window_event` *before* the `id_map` lookup (the dialog has no `wid`).
     Works on every platform, so it is the universal fallback (Windows without GnuPG in particular).
   - `connect_dialog.rs`: the **connection dialog** (`ConnectDialog`), shown when the binary is started with no
@@ -511,16 +511,25 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     *collects*: `handle_key`/`handle_mouse` return a `ConnectAction`, whose `Connect(ConnectDetails)` carries a
     URI in exactly the form `parse_target` takes on the command line (`build_uri`, unit-tested against
     `parse_target`) plus the username/password. Connecting, and the state machine around it, live in `main.rs`.
-    Two things it does that `auth_dialog.rs` does not: it is **DPI-aware** (a logical-size window, with the
-    layout written in the units of a 100% display and scaled through `px()`/`font_scale()`), and it hit-tests the
+    Like `auth_dialog.rs` it is **DPI-aware** (a logical-size window, with the layout written in the units of a
+    100% display and scaled through `px()`, and a `Font` created at that scale); unlike it, it hit-tests the
     pointer itself (`Rect::contains` against rectangles computed in *physical* pixels, the same ones used to
     draw, so the two cannot drift apart). Fields freeze while a connection attempt is in flight (`Status`).
-  - `font.rs` + `paint.rs`: what both dialogs draw with, since there is no text or widget dependency here.
-    `font.rs` is Spleen 8x16 (BSD-2-Clause, credited in the file and in `README.md`), printable ASCII only,
+  - `field.rs`: the single-line text `Field` both dialogs edit their values with — caret, selection (shift+arrows,
+    Ctrl+A, mouse drag, double click), Ctrl+C/X/V straight through `copypasta` (there is no clipboard thread
+    before a session exists), horizontal scrolling. Traps: Ctrl+Alt is AltGr and must keep typing characters
+    (`@` on many layouts), and a password is never copied. `draw` records where each character ended up
+    (`stops`), which is what the mouse is matched against.
+  - `font.rs`/`gdi.rs` + `paint.rs`: what both dialogs draw with, since there is no text or widget dependency
+    here. The `font` module has two implementations of the same `Font`, picked in `mod.rs`: `gdi.rs` on Windows
+    (Segoe UI rasterized by GDI at the display's exact scale, blended in per channel so ClearType works) and
+    `font.rs` everywhere else. The latter is Spleen 8x16 (BSD-2-Clause, credited in the file and in `README.md`), printable ASCII only,
     converted from the upstream BDF with the bit order reversed so bit 0 is the leftmost column; it replaced a
-    public-domain 8x8 font that had to be drawn at double size and looked it. `paint.rs` is `fill_rect` and
-    `outline`. Both dialogs measure text by counting characters, which only works because the font is monospaced
-    (`font::GLYPH_W`/`GLYPH_H`, `font::text_width`).
+    public-domain 8x8 font that had to be drawn at double size and looked it. It only scales by whole
+    numbers and rounds *down*: rounding up made the text overflow the layout at 150%. Segoe UI is proportional,
+    so the dialogs must measure text with `Font::width`, never by counting characters. `paint.rs` is
+    `fill_rect`, `outline`, `Rect` and `create_centred` (the dialogs open in the middle of the primary monitor, with
+    the embedded xpra icon on Windows).
   - `remote_logging.rs`: **client→server log forwarding** (xpra's `--remote-logging=send`), plus the whole of the
     *local* log output. `RemoteLogger` is the global `log::Log`: it prints locally via `LocalLogger` *and* forwards
     info-and-above

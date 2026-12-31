@@ -5,6 +5,12 @@ pub mod clipboard;
 pub mod connect_dialog;
 pub mod dock;
 pub mod draw_decoder;
+pub mod field;
+// what the dialogs draw their text with: the native font on Windows, a built-in bitmap one elsewhere.
+#[cfg(not(windows))]
+pub mod font;
+#[cfg(windows)]
+#[path = "gdi.rs"]
 pub mod font;
 pub mod keymap;
 pub mod link;

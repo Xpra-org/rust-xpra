@@ -1,4 +1,5 @@
-// The bitmap font the hand-drawn dialogs blit their text with (auth_dialog, connect_dialog):
+// The bitmap font the hand-drawn dialogs blit their text with (auth_dialog, connect_dialog) on
+// every platform but Windows, which has gdi.rs in place of this file (see mod.rs):
 // there is no text-rendering dependency in this project - windows are server-rendered pixels - so
 // glyphs are drawn by hand into the softbuffer framebuffer, the same manual pixel style as
 // window.rs. Printable ASCII (0x20..=0x7E) only, which is all the dialogs need.
@@ -13,10 +14,9 @@
 // bit is background; the byte order is reversed from the BDF's so that - as in the old table - bit
 // 0 (0x01) is the leftmost column.
 
-// Every glyph is this size: the font is monospaced, which is what lets the dialogs measure a string
-// by counting its characters.
-pub const GLYPH_W: i32 = 8;
-pub const GLYPH_H: i32 = 16;
+// Every glyph is this size: the font is monospaced, so a string is measured by counting characters.
+const GLYPH_W: i32 = 8;
+const GLYPH_H: i32 = 16;
 
 #[rustfmt::skip]
 static FONT: [[u8; GLYPH_H as usize]; 95] = [
@@ -117,40 +117,63 @@ static FONT: [[u8; GLYPH_H as usize]; 95] = [
     [0x00,0x00,0x00,0x00,0x00,0x00,0x4C,0x7E,0x32,0x00,0x00,0x00,0x00,0x00,0x00,0x00], // 0x7e ~
 ];
 
-// Draw `text` into `fb` (a `fb_width`-wide 0x00RRGGBB framebuffer) at top-left (x, y), each glyph
-// scaled by `scale`, in `color`. Non-printable/out-of-range bytes render as blank cells. Pixels
-// outside the framebuffer are clipped.
-pub fn blit_str(fb: &mut [u32], fb_width: usize, x: i32, y: i32, scale: i32, text: &str, color: u32) {
-    let fb_height = (fb.len() / fb_width.max(1)) as i32;
-    let mut cx = x;
-    for ch in text.bytes() {
-        let glyph = if (0x20..=0x7E).contains(&ch) {
-            &FONT[(ch - 0x20) as usize]
-        } else {
-            &FONT[0] // space
-        };
-        for (row, bits) in glyph.iter().enumerate() {
-            for col in 0..GLYPH_W {
-                if bits & (1 << col) == 0 {
-                    continue;
-                }
-                // scale each font pixel into a scale x scale block:
-                for dy in 0..scale {
-                    for dx in 0..scale {
-                        let px = cx + col * scale + dx;
-                        let py = y + row as i32 * scale + dy;
-                        if px >= 0 && px < fb_width as i32 && py >= 0 && py < fb_height {
-                            fb[py as usize * fb_width + px as usize] = color;
+// What the password fields show for each character. Not one of Spleen's.
+const BULLET: [u8; GLYPH_H as usize] =
+    [0x00,0x00,0x00,0x00,0x00,0x3C,0x7E,0x7E,0x7E,0x7E,0x3C,0x00,0x00,0x00,0x00,0x00];
+
+pub struct Font {
+    scale: i32, // framebuffer pixels per font pixel
+}
+
+impl Font {
+    // `scale` is the number of physical pixels per logical one. A bitmap font can only be scaled
+    // by whole numbers, so it is rounded *down*: a 150% display gets text that is a little small
+    // for the layout around it, where rounding up would make it too big to fit in.
+    pub fn new(scale: f64) -> Self {
+        Font { scale: (scale as i32).max(1) }
+    }
+
+    // the height of a line of text, in pixels.
+    pub fn height(&self) -> i32 {
+        GLYPH_H * self.scale
+    }
+
+    // the width of `text`, in pixels.
+    pub fn width(&self, text: &str) -> i32 {
+        text.chars().count() as i32 * GLYPH_W * self.scale
+    }
+
+    // Draw `text` into `fb` (a `fb_width`-wide 0x00RRGGBB framebuffer) at top-left (x, y), in
+    // `color`. Characters it has no glyph for render as blank cells. Pixels outside the
+    // framebuffer are clipped.
+    pub fn draw(&self, fb: &mut [u32], fb_width: usize, x: i32, y: i32, text: &str, color: u32) {
+        let scale = self.scale;
+        let fb_height = (fb.len() / fb_width.max(1)) as i32;
+        let mut cx = x;
+        for ch in text.chars() {
+            let glyph = match ch {
+                ' '..='~' => &FONT[ch as usize - 0x20],
+                '●' => &BULLET,
+                _ => &FONT[0], // space
+            };
+            for (row, bits) in glyph.iter().enumerate() {
+                for col in 0..GLYPH_W {
+                    if bits & (1 << col) == 0 {
+                        continue;
+                    }
+                    // scale each font pixel into a scale x scale block:
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            let px = cx + col * scale + dx;
+                            let py = y + row as i32 * scale + dy;
+                            if px >= 0 && px < fb_width as i32 && py >= 0 && py < fb_height {
+                                fb[py as usize * fb_width + px as usize] = color;
+                            }
                         }
                     }
                 }
             }
+            cx += GLYPH_W * scale; // advance one cell (glyphs include their own spacing)
         }
-        cx += GLYPH_W * scale; // advance one cell (glyphs include their own spacing)
     }
-}
-
-// The width of `text` when drawn at `scale`, in pixels.
-pub fn text_width(text: &str, scale: i32) -> i32 {
-    text.chars().count() as i32 * GLYPH_W * scale
 }
