@@ -1,6 +1,40 @@
 # Changelog
 
 ## [0.5.0] Unreleased
+* ✨ Features:
+  * [show the user's own pointer over remote windows](https://github.com/Xpra-org/rust-xpra/commit/d09d3c485dc7594ee8977c494ad5be368121bd9b) —
+    the server's picture of it was enlarged with the windows, whatever pointer size the user had chosen
+  * [keep a new window's title bar on screen](https://github.com/Xpra-org/rust-xpra/commit/0e82116ca2e7dd107a1e154dd9d873538d4b3d00) —
+    a window that the server placed at the top of its screen opened with its title bar above the monitor,
+    and could not be moved, resized or closed
+  * [make the connection and password dialogs behave like native ones](https://github.com/Xpra-org/rust-xpra/commit/8fde351606319a01b172f1b4f80aba6f5330470e) —
+    at 150% their labels were cut off, and there was no selecting or pasting; on MS Windows the text is in Segoe UI
+  * [ask for the display in the connection dialog, for ssh](https://github.com/Xpra-org/rust-xpra/commit/0f6014b0846c21bfb9553e2ac702832a4f78b20c) —
+    without one, the remote xpra refuses a user who has more than one session
+  * [find the Opus decoder of MS Windows](https://github.com/Xpra-org/rust-xpra/commit/12e3fe5b71dbd9fc2e50f67410dda87b947954fd) —
+    it only outputs float, we asked for PCM, and there was no sound
+* 🌈 Encodings:
+  * [ask the server to refresh windows without loss](https://github.com/Xpra-org/rust-xpra/commit/ab4c97ae488268bc70deb75622874a218df8c0f7) —
+    the last lossy picture of a window that had stopped changing was never replaced, which left its text blurred
+* 🖧 Network:
+  * [speak ssh without an `ssh` program, in builds with `--features ssh-native`](https://github.com/Xpra-org/rust-xpra/commit/fb15a2709ccdc80381e532da02634a7ef6cfde34) —
+    for the workstations where OpenSSH is missing or blocked by policy; off by default, and it does not read `ssh_config`
+  * [take a `ProxyCommand` in `--ssh` in those builds](https://github.com/Xpra-org/rust-xpra/commit/d65622b277d8e33db49762145f5b1b9ae3ed12ae) —
+    some servers can only be reached through a jump host or a tunnel
+  * [notice failed and dead connections](https://github.com/Xpra-org/rust-xpra/commit/6eda8950e3fb98221b84be89e45687eaa5958117) —
+    a session whose server or network had gone just froze: its windows and tray icon now say so after 15 seconds,
+    and it ends after 60. Also adds `--reconnect=yes`, and `--disconnect=TARGET` on MS Windows
+  * [add `--timeout=SECONDS`](https://github.com/Xpra-org/rust-xpra/commit/ed3dfb798fe7e9b031f266c6aa65d0c79a7afd29) —
+    one limit for connecting, for the server's answer and for its silence: nothing bounded a server that accepts
+    the connection and then says nothing
+  * [replace `--ssl-insecure` with `--verify-tls=PATH` or `=false`](https://github.com/Xpra-org/rust-xpra/commit/c4807aa7d88f74bc5f84b23d8fac807e634bceaf) —
+    trusting a private CA or a self-signed certificate meant verifying nothing at all; `=false` is the old option
+  * [default to ports 80 and 443 for `ws://` and `wss://`](https://github.com/Xpra-org/rust-xpra/commit/9a48017165c61fa8eb018aa79733c35863bf7a8c) —
+    a URL copied from a browser failed with "invalid socket address"; errors now name the phase that failed
+  * [don't wait for the whole body of a refused websocket upgrade](https://github.com/Xpra-org/rust-xpra/commit/dc5acc94bf71cade6934f7a06c8ec88c2df55152) —
+    a server that sent less than it had announced left the client waiting
+  * [don't panic on a machine without a machine id](https://github.com/Xpra-org/rust-xpra/commit/5fbb1a9d0d3941c860081d2abc59dd74fecd441f) —
+    the client ended before it had said hello on a Linux without `/etc/machine-id`, as containers often are
 
 ## [0.4.0] 2026-11-09
 * 🔧 Platforms, build and packaging:
