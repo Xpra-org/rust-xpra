@@ -1,5 +1,5 @@
 // Windows system tray (notification area) icon, with a right-click menu whose only action is
-// "Exit", and the balloon notifications the same icon can raise. Hand-rolled on
+// "Disconnect", and the balloon notifications the same icon can raise. Hand-rolled on
 // `Shell_NotifyIconW`, in the same spirit as `net/`'s hand-rolled websocket and digests: the API
 // surface needed here is small, and the `windows` crate is already a dependency for Media
 // Foundation, so this costs a few extra feature flags and no new crate.
@@ -14,22 +14,29 @@
 // cross-thread `HWND`. See winit's `platform_impl/windows/event_loop.rs`.
 //
 // The one thing a window procedure cannot reach is the `ActiveEventLoop` that `XpraClient::quit`
-// needs, so choosing "Exit" posts a synthesized client-side `tray-exit` packet through the
+// needs, so choosing "Disconnect" posts a synthesized client-side `tray-exit` packet through the
 // `EventLoopProxy` - the same trick the ping timer, the decode thread and the pinentry worker use.
+//
+// The window is also how `xpra --disconnect=TARGET` finds a running client and asks it to leave
+// (`disconnect`): its title is the client's target.
 
-use log::{debug, warn};
+use std::cell::{Cell, RefCell};
+
+use log::{debug, info, warn};
 use winit::event_loop::EventLoopProxy;
 
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NONE, NIIF_USER, NIM_ADD,
     NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, LoadIconW, LoadImageW,
+    DestroyWindow, FindWindowExW, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowTextW, GetWindowThreadProcessId, LoadIconW, LoadImageW,
     PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW,
     TrackPopupMenu, GWLP_USERDATA, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MF_GRAYED,
     MF_SEPARATOR, MF_STRING, SM_CXSMICON, SM_CYSMICON, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
@@ -38,16 +45,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use xpra::net::packet::Packet;
+use xpra::net::uri::{parse_target, Target};
 
 use super::client::client_packet;
 
 // Private message the shell posts to our window for every mouse event on the icon. Anything from
 // WM_APP up is an application's to define.
 const WM_TRAY: u32 = WM_APP + 1;
+// Posted by another process, to have this client disconnect (see `disconnect`).
+const WM_DISCONNECT: u32 = WM_APP + 2;
 // The single tray icon's id, and the single menu command id. Both are ours to pick, but the command
 // id must not be 0: `TrackPopupMenu` returns 0 to mean "dismissed without choosing anything".
 const TRAY_ICON_ID: u32 = 1;
-const IDM_EXIT: usize = 1;
+const IDM_DISCONNECT: usize = 1;
 // The icon resource id embedded by build.rs (`set_icon_with_id(.., "1")`).
 pub const ICON_RESOURCE_ID: usize = 1;
 
@@ -55,13 +65,56 @@ pub const ICON_RESOURCE_ID: usize = 1;
 // window procedure is a plain `extern "system" fn` with nowhere else to keep state.
 struct TrayState {
     proxy: EventLoopProxy<Packet>,
-    // the greyed-out first line of the menu, naming the session ("xpra @ HOST:PORT")
-    title: Vec<u16>,
+    // the greyed-out first line of the menu, naming the session (see `label`)
+    title: RefCell<Vec<u16>>,
     // "TaskbarCreated", broadcast by the shell when explorer restarts and every tray icon has to be
     // added again. Registered rather than a constant: the id is only assigned at runtime.
     taskbar_created: u32,
     // kept so the icon can be re-added on that broadcast, and deleted on the way out
-    nid: NOTIFYICONDATAW,
+    nid: Cell<NOTIFYICONDATAW>,
+}
+
+// What the icon says: the session and, if there is something to say about it, its status -
+// "Tempest (node7:3) - no window". A session with no name goes by its target.
+pub fn label(session_name: &str, target: &str, status: &str) -> String {
+    let session = match parse_target(target) {
+        Ok(target) if !session_name.is_empty() => format!("{session_name} ({})", target.place()),
+        _ => format!("xpra @ {target}"),
+    };
+    if status.is_empty() { session } else { format!("{session} - {status}") }
+}
+
+// Have every client that is connected to this target disconnect, and wait until they have ended.
+// Returns how many there were.
+pub fn disconnect(target: &Target) -> Result<usize, String> {
+    let mut count = 0;
+    let mut hwnd = HWND::default();
+    unsafe {
+        while let Ok(next) = FindWindowExW(None, hwnd, w!("XpraTray"), None) {
+            hwnd = next;
+            let mut title = [0u16; 2048];
+            let length = GetWindowTextW(hwnd, &mut title) as usize;
+            let title = String::from_utf16_lossy(&title[..length]);
+            if !parse_target(&title).is_ok_and(|other| other.is_same(target)) {
+                continue;
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let error = |e: windows::core::Error| format!("failed to disconnect process {pid}: {e}");
+            let process = OpenProcess(PROCESS_SYNCHRONIZE, false, pid).map_err(error)?;
+            let ended = PostMessageW(hwnd, WM_DISCONNECT, WPARAM(0), LPARAM(0))
+                .map(|_| WaitForSingleObject(process, 10_000) == WAIT_OBJECT_0);
+            let _ = CloseHandle(process);
+            if !ended.map_err(error)? {
+                return Err(format!("process {pid} did not end in 10 seconds"));
+            }
+            info!("disconnected process {pid} from {title}");
+            count += 1;
+            // it took its window along, and the search cannot go on from one that is gone
+            hwnd = HWND::default();
+        }
+    }
+    Ok(count)
 }
 
 pub struct Tray {
@@ -104,7 +157,7 @@ impl Tray {
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 w!("XpraTray"),
-                w!("Xpra"),
+                &HSTRING::from(target),
                 WS_OVERLAPPED,
                 0,
                 0,
@@ -127,14 +180,15 @@ impl Tray {
                 hIcon: icon,
                 ..Default::default()
             };
+            let label = label("", target, "");
             // szTip is a fixed [u16; 128] that has to stay NUL-terminated, hence the truncation.
-            write_wide(&mut nid.szTip, &format!("Xpra - {target}"));
+            write_wide(&mut nid.szTip, &label);
 
             let state = Box::into_raw(Box::new(TrayState {
                 proxy,
-                title: wide(&format!("xpra @ {target}")),
+                title: RefCell::new(menu_text(&label)),
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
-                nid,
+                nid: Cell::new(nid),
             }));
             // Nothing is dispatched to us between CreateWindowExW returning and the UI thread going
             // back to winit's message loop, so setting this here (rather than from WM_NCCREATE) is
@@ -151,6 +205,22 @@ impl Tray {
             debug!("system tray icon added");
             Ok(Tray { hwnd, icon, state, shown_notification: None })
         }
+    }
+
+    // Name the session, and say how it is doing, in the tooltip and the menu (see `label`).
+    pub fn set_label(&mut self, label: &str) {
+        let state = unsafe { &*self.state };
+        let title = menu_text(label);
+        if *state.title.borrow() == title {
+            return;
+        }
+        debug!("system tray icon: {label}");
+        state.title.replace(title);
+        let mut nid = state.nid.get();
+        write_wide(&mut nid.szTip, label);
+        state.nid.set(nid);
+        nid.uFlags = NIF_TIP;
+        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
     }
 
     // Show a server-forwarded desktop notification as a balloon on the tray icon.
@@ -180,7 +250,7 @@ impl Tray {
         unsafe {
             // a copy: the stored NOTIFYICONDATAW keeps the icon/message/tooltip flags it was added
             // with, which is what the TaskbarCreated re-add needs.
-            let mut nid = (*self.state).nid;
+            let mut nid = (*self.state).nid.get();
             // NIF_ICON so hIcon is read: NIIF_USER shows the icon's own image (our xpra icon)
             // as the balloon's title icon, rather than the generic "i" NIIF_INFO would give.
             nid.uFlags = NIF_INFO | NIF_ICON;
@@ -207,7 +277,7 @@ impl Tray {
         self.shown_notification = None;
         debug!("withdrawing the tray balloon for notification {notification_id}");
         unsafe {
-            let mut nid = (*self.state).nid;
+            let mut nid = (*self.state).nid.get();
             nid.uFlags = NIF_INFO;
             nid.dwInfoFlags = NIIF_NONE;
             // an empty szInfo is documented as "remove the balloon"
@@ -227,7 +297,7 @@ impl Drop for Tray {
         unsafe {
             // WM_DESTROY removes the icon too; doing it here first makes it disappear immediately
             // even if the window teardown is delayed, and a second NIM_DELETE is harmless.
-            let _ = Shell_NotifyIconW(NIM_DELETE, &(*self.state).nid);
+            let _ = Shell_NotifyIconW(NIM_DELETE, &(*self.state).nid.get());
             let _ = DestroyWindow(self.hwnd);
             let _ = DestroyIcon(self.icon);
             drop(Box::from_raw(self.state));
@@ -287,14 +357,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 LRESULT(0)
             }
+            WM_DISCONNECT => {
+                let _ = state.proxy.send_event(client_packet("tray-exit", ""));
+                LRESULT(0)
+            }
             WM_DESTROY => {
-                let _ = Shell_NotifyIconW(NIM_DELETE, &state.nid);
+                let _ = Shell_NotifyIconW(NIM_DELETE, &state.nid.get());
                 LRESULT(0)
             }
             // explorer.exe restarted and threw away every tray icon: put ours back.
             _ if msg == state.taskbar_created => {
                 debug!("the taskbar was recreated, re-adding the tray icon");
-                let _ = Shell_NotifyIconW(NIM_ADD, &state.nid);
+                let _ = Shell_NotifyIconW(NIM_ADD, &state.nid.get());
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -318,9 +392,9 @@ fn show_menu(state: &TrayState, hwnd: HWND) {
             return;
         };
         // a greyed header naming the session, then the only real entry:
-        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(state.title.as_ptr()));
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(state.title.borrow().as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("Exit"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_DISCONNECT, w!("Disconnect"));
 
         // The SetForegroundWindow / PostMessage(WM_NULL) pair around TrackPopupMenu is the
         // documented workaround (Microsoft KB135788) for a menu owned by a window that is not in
@@ -343,7 +417,7 @@ fn show_menu(state: &TrayState, hwnd: HWND) {
 
     // TPM_RETURNCMD makes TrackPopupMenu return the chosen command id (0 = dismissed), so there is
     // no WM_COMMAND to handle.
-    if chosen.0 as usize == IDM_EXIT {
+    if chosen.0 as usize == IDM_DISCONNECT {
         // hand it to the UI thread's packet dispatch, which is where the ActiveEventLoop lives.
         let _ = state.proxy.send_event(client_packet("tray-exit", ""));
     }
@@ -354,9 +428,32 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+// The same for a menu entry, where a single `&` would underline the next character.
+fn menu_text(s: &str) -> Vec<u16> {
+    wide(&s.replace('&', "&&"))
+}
+
 // Copy a string into a fixed-size Win32 wide buffer, truncating so the NUL terminator survives.
 fn write_wide(buffer: &mut [u16], s: &str) {
     let encoded: Vec<u16> = s.encode_utf16().take(buffer.len() - 1).collect();
     buffer[..encoded.len()].copy_from_slice(&encoded);
     buffer[encoded.len()] = 0;
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::label;
+
+    #[test]
+    fn a_named_session_is_told_by_its_name_and_place() {
+        assert_eq!(label("Tempest", "ssh://user@node7/3", ""), "Tempest (node7:3)");
+        assert_eq!(label("Tempest", "ssh://user@node7:2222/3", "no window"), "Tempest (node7:3) - no window");
+        assert_eq!(label("Tempest", "wss://node7/", ""), "Tempest (node7:443)");
+    }
+
+    #[test]
+    fn a_session_with_no_name_is_told_by_its_target() {
+        assert_eq!(label("", "ssh://user@node7/3", "connecting"), "xpra @ ssh://user@node7/3 - connecting");
+    }
 }

@@ -13,6 +13,7 @@ pub mod font;
 #[path = "gdi.rs"]
 pub mod font;
 pub mod keymap;
+pub mod link;
 pub mod mmap;
 pub mod paint;
 pub mod pinentry;

@@ -12,8 +12,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose;
-use log::trace;
+use log::{debug, trace};
 
+use super::connection::abort_tcp;
 use super::sha1::sha1;
 use super::tls::SharedTlsStream;
 
@@ -36,6 +37,8 @@ const OPCODE_PONG: u8 = 0xA;
 pub trait CloneableStream: Read + Write + Sized {
     fn try_clone(&self) -> io::Result<Self>;
     fn write_frame(&mut self, data: &[u8]) -> io::Result<()>;
+    // see `Connection::abort`
+    fn abort(&self);
 }
 
 impl CloneableStream for TcpStream {
@@ -46,6 +49,10 @@ impl CloneableStream for TcpStream {
     fn write_frame(&mut self, data: &[u8]) -> io::Result<()> {
         self.write_all(data)
     }
+
+    fn abort(&self) {
+        abort_tcp(self);
+    }
 }
 
 impl CloneableStream for SharedTlsStream {
@@ -55,6 +62,10 @@ impl CloneableStream for SharedTlsStream {
 
     fn write_frame(&mut self, data: &[u8]) -> io::Result<()> {
         SharedTlsStream::write_all(self, data)
+    }
+
+    fn abort(&self) {
+        SharedTlsStream::abort(self)
     }
 }
 
@@ -71,6 +82,10 @@ impl<S: CloneableStream> WebSocketStream<S> {
             read_buf: Vec::new(),
             read_pos: 0,
         })
+    }
+
+    pub fn abort(&self) {
+        self.stream.abort();
     }
 
     fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
@@ -211,23 +226,47 @@ pub fn connect<S: CloneableStream>(mut stream: S, host: &str, path: &str) -> Res
     trace!("websocket handshake response: {:?}", response_str);
     let mut lines = response_str.split("\r\n");
     let status_line = lines.next().unwrap_or("");
+    let headers: Vec<(&str, &str)> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(k, v)| (k.trim(), v.trim()))
+        .collect();
+    let header = |name: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| *v);
     if !status_line.contains(" 101 ") {
-        return Err(format!("unexpected websocket handshake response: {status_line:?}"));
+        let why = refusal(&mut stream, header("content-type"), header("content-length"));
+        return Err(format!("unexpected websocket handshake response: {status_line:?}{why}"));
     }
-    let mut accept_header = None;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("sec-websocket-accept") {
-                accept_header = Some(v.trim().to_string());
-            }
-        }
-    }
+    let accept_header = header("sec-websocket-accept");
     let expected = accept_key(&key);
     match &accept_header {
         Some(accept) if *accept == expected => {}
         other => return Err(format!("invalid Sec-WebSocket-Accept: got {other:?}, expected {expected:?}")),
     }
+    debug!("websocket handshake with {host:?} done");
     Ok(WebSocketStream { stream, read_buf: Vec::new(), read_pos: 0 })
+}
+
+// What a server that refused the upgrade had to say about it, as ": <first line>": only a
+// plain text body, since an html error page says nothing its status line does not, and only one
+// whose length is known. Reading stops at the end of that line, so that this never waits for the
+// rest of a body that was announced but not sent. The control characters are left out: the
+// message ends up in a terminal.
+fn refusal<S: Read>(stream: &mut S, content_type: Option<&str>, content_length: Option<&str>) -> String {
+    const LIMIT: usize = 1024;
+    let is_text = content_type.is_some_and(|t| t.to_ascii_lowercase().starts_with("text/plain"));
+    let length = content_length.and_then(|l| l.parse::<usize>().ok()).unwrap_or(0).min(LIMIT);
+    if !is_text || length == 0 {
+        return String::new();
+    }
+    let mut body = Vec::new();
+    let mut byte = [0u8; 1];
+    while body.len() < length && stream.read_exact(&mut byte).is_ok() {
+        if byte[0] == b'\n' && !body.trim_ascii().is_empty() {
+            break;
+        }
+        body.push(byte[0]);
+    }
+    let line = String::from_utf8_lossy(&body).trim().replace(char::is_control, "");
+    if line.is_empty() { line } else { format!(": {line}") }
 }
 
 fn accept_key(client_key: &str) -> String {
@@ -271,7 +310,9 @@ fn random_bytes8() -> [u8; 8] {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::net::TcpListener;
     use std::rc::Rc;
+    use std::time::{Duration, Instant};
 
     // An in-memory peer: `input` is what the server sends us, `output` collects what we send it.
     // With `handshake` set it answers the upgrade request instead, which it can only do once it
@@ -332,6 +373,7 @@ mod tests {
         fn write_frame(&mut self, data: &[u8]) -> io::Result<()> {
             self.write_all(data)
         }
+        fn abort(&self) {}
     }
 
     // a server->client frame, which is never masked
@@ -450,6 +492,59 @@ mod tests {
         // a plain http server on the port, or an xpra server without websocket support
         let response = b"HTTP/1.1 404 Not Found\r\n\r\n".to_vec();
         assert!(connect(Fake::new(response), "server:10000", "/").is_err());
+    }
+
+    fn refused(response: &str) -> String {
+        match connect(Fake::new(response.as_bytes().to_vec()), "server:10000", "/") {
+            Ok(_) => panic!("{response:?} was accepted"),
+            Err(error) => error,
+        }
+    }
+
+    #[test]
+    fn a_refusal_in_plain_text_is_quoted() {
+        // the reason is often only in the body: a relay with nothing behind it any more
+        let error = refused("HTTP/1.1 502 Bad Gateway\r\ncontent-type: text/plain; charset=utf-8\r\n\
+                             content-length: 29\r\n\r\nthe session is gone\nand more\n");
+        assert!(error.ends_with("\"HTTP/1.1 502 Bad Gateway\": the session is gone"), "{error}");
+    }
+
+    #[test]
+    fn a_refusal_is_quoted_without_waiting_for_the_rest_of_its_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        // only so that a regression fails instead of hanging the tests
+        let timeout = Duration::from_secs(5);
+        client.set_read_timeout(Some(timeout)).unwrap();
+        // the server announces more than it sends, and keeps the connection open
+        let (mut server, _) = listener.accept().unwrap();
+        server.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\n\
+                           Content-Length: 99\r\n\r\nbusy\n").unwrap();
+        let start = Instant::now();
+        let error = connect(client, "server:10000", "/").err().unwrap();
+        assert!(error.ends_with("503 Service Unavailable\": busy"), "{error}");
+        assert!(start.elapsed() < timeout, "waited for {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_refusal_cannot_send_control_characters_to_the_terminal() {
+        let error = refused("HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\
+                             Content-Length: 15\r\n\r\n\x1b[2Jno\rentry\x07\r\n");
+        assert!(error.ends_with("403 Forbidden\": [2Jnoentry"), "{error:?}");
+    }
+
+    #[test]
+    fn a_refusal_that_cannot_be_quoted_still_names_the_status() {
+        for response in [
+            "HTTP/1.0 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: 6\r\n\r\n<html>",
+            // no length: reading on could block for as long as the server keeps the connection
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\n\r\nbusy",
+            // nothing sent of what was announced
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 99\r\n\r\n",
+        ] {
+            let error = refused(response);
+            assert!(error.ends_with("503 Service Unavailable\""), "{error}");
+        }
     }
 
     #[test]

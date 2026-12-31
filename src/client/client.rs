@@ -35,7 +35,7 @@ use xpra::exit_codes::ExitCode;
 use xpra::net::serde::VERSION_KEY_STR;
 use xpra::{CLIENT_VERSION, MIN_PROTOCOL_VERSION};
 use xpra::net::connection::Connection;
-use xpra::net::io::{write_packet, read_packet};
+use xpra::net::io::{write_packet, read_first_packet, read_packet};
 use xpra::net::serde::parse_packet;
 use xpra::net::packet::{
     Packet, yaml_bytes, yaml_hash, yaml_hash_bool, yaml_hash_str, yaml_hash_strings, yaml_i32,
@@ -43,6 +43,7 @@ use xpra::net::packet::{
 };
 use xpra::net::rand::secure_hex;
 use xpra::net::sha256::hmac_sha256_hex;
+use xpra::net::ssh;
 use super::auth_dialog::{AuthDialog, DialogAction};
 #[cfg(windows)]
 use super::audio::{
@@ -52,6 +53,7 @@ use super::audio::{
 use super::clipboard::start_clipboard_loop;
 use super::draw_decoder;
 use super::keymap;
+use super::link::{self, Counted, Limits, Link, Pulse, Silence};
 use super::mmap::{self, MmapArea};
 use super::pinentry::{find_pinentry, spawn_pinentry};
 use super::dock;
@@ -92,10 +94,6 @@ fn clipboard_data_text(data: &Yaml) -> Option<String> {
     }
     None
 }
-
-// How often we send our own `ping` once the session is up. A few seconds keeps the server's view
-// of our latency fresh without being chatty; xpra's own client pings on a similar cadence.
-const PING_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default, PartialEq)]
 struct WindowSizeConstraints {
@@ -512,6 +510,24 @@ pub struct XpraClient {
     // write): it holds the code we'll exit the process with, and stops us from writing to (and
     // complaining about) a dead connection while the event loop winds down.
     pub exit_code: Option<ExitCode>,
+    // what this connection's threads share about it (client/link.rs)
+    link: Arc<Link>,
+    // how long to wait for the server, and since when: `--timeout` includes the time that
+    // connecting took
+    pub limits: Limits,
+    pub since: Instant,
+    // a write has failed: nothing more is sent, while the reader thread gets to what the server
+    // may have said last
+    write_failed: bool,
+    // the server has stopped answering our pings, for now
+    silent: bool,
+    // `--reconnect`: a lost connection sets `lost`, for `App` (main.rs) to make another one,
+    // instead of ending the client. `attempt` is 0 on the first connection.
+    pub reconnect: bool,
+    pub attempt: u32,
+    pub lost: bool,
+    // the server's `--session-name`, if it has one
+    pub session_name: String,
     // shared with the global logger (see remote_logging.rs): we drop our `EventLoopProxy` into it
     // once the server's hello confirms it accepts client logs, which switches on forwarding of
     // info-and-above records to the server as `logging` packets. Empty otherwise.
@@ -526,9 +542,8 @@ pub struct XpraClient {
     // the last plain-text value synced in either direction, used to break the copy<->paste feedback
     // loop: a value we just wrote locally is not re-sent to the server, and vice-versa.
     pub last_clipboard: String,
-    // the connection string as the user typed it, kept to name the session in the system tray's
-    // tooltip and menu header. Only read on Windows, which is the only platform with a tray.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    // the connection string as the user typed it: names the session in the system tray, and is
+    // connected to again with `--reconnect`.
     pub target: String,
     // credentials collected by the connection dialog (see connect_dialog.rs), when the client was
     // started without a target on the command line. `username` overrides the one we would otherwise
@@ -541,7 +556,7 @@ pub struct XpraClient {
     // the server's reply; the decode thread holds the other `Arc`. `None` when mmap is switched
     // off, unsupported, or could not be set up.
     pub mmap: Option<Arc<MmapArea>>,
-    // the Windows notification-area icon and its "Exit" menu (see tray.rs), created in `resumed`
+    // the Windows notification-area icon and its "Disconnect" menu (see tray.rs), created in `resumed`
     // and removed when this client is dropped. `None` if the tray could not be created, which is
     // not fatal - the client just has no tray.
     #[cfg(windows)]
@@ -633,12 +648,13 @@ fn read_mmap_pixels(packet: &Packet, area: &MmapArea, options: Option<&Yaml>,
     area.read_image(chunks, w, h, rowstride)
 }
 
+const CLOSED: &str = "connection closed by the server";
+
 fn connection_error(e: &io::Error) -> String {
     match e.kind() {
         // what a killed server looks like: the socket closed mid-packet (or between packets),
         // and "failed to fill whole buffer" is not a helpful thing to show the user.
-        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset =>
-            "connection closed by the server".to_string(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => CLOSED.to_string(),
         _ => e.to_string(),
     }
 }
@@ -788,6 +804,15 @@ impl XpraClient {
             x11_hints: std::cell::OnceCell::new(),
             pending_challenge: None,
             exit_code: None,
+            link: Arc::default(),
+            limits: Limits::default(),
+            since: Instant::now(),
+            write_failed: false,
+            silent: false,
+            reconnect: false,
+            attempt: 0,
+            lost: false,
+            session_name: String::new(),
             log_sink,
             clipboard: None,
             clipboard_enabled: false,
@@ -809,7 +834,7 @@ impl XpraClient {
         }
     }
 
-    // Leave the session for a local reason (the tray's "Exit" item, an interrupt): tell the
+    // Leave the session for a local reason (the tray's "Disconnect" item, an interrupt): tell the
     // server why - the way xpra's own client does, `disconnect` having become `connection-close` -
     // and then stop. The packet has to go out *before* quit(), which sets exit_code and thereby
     // turns write_json into a no-op.
@@ -826,11 +851,67 @@ impl XpraClient {
         event_loop.exit();
     }
 
-    // losing the connection before the session is up means we never had a usable server
-    // (wrong port, not an xpra server, rejected before `startup-complete`, ...), which xpra
-    // reports as `CONNECTION_FAILED` rather than `CONNECTION_LOST`.
-    fn connection_lost_code(&self) -> ExitCode {
-        if self.startup_complete { ExitCode::ConnectionLost } else { ExitCode::ConnectionFailed }
+    // What to exit with, and why, once the connection has failed with this error. Losing it
+    // before the session is up means we never had a usable server (wrong port, not an xpra
+    // server, rejected before `startup-complete`, ...), which xpra reports as `CONNECTION_FAILED`
+    // rather than `CONNECTION_LOST` - or as `SSH_FAILURE`, when it is ssh that failed.
+    // All the stream itself can tell is that it closed: our own reason for closing it, or the
+    // status ssh ended with, says more.
+    fn why_lost(&mut self, error: String) -> (ExitCode, String) {
+        let mut exit_code = if self.startup_complete || self.attempt > 0 {
+            ExitCode::ConnectionLost
+        } else {
+            ExitCode::ConnectionFailed
+        };
+        self.lost = self.reconnect && (self.startup_complete || self.attempt > 0);
+        if let Some(verdict) = self.link.verdict() {
+            return (exit_code, verdict);
+        }
+        let Connection::Ssh(ssh) = &self.stream else {
+            return (exit_code, error);
+        };
+        let Some(status) = ssh.exit_status() else {
+            return (exit_code, error);
+        };
+        if !status.success() && exit_code == ExitCode::ConnectionFailed {
+            exit_code = ExitCode::SshFailure;
+        }
+        // ssh got there, and the remote xpra found no session: there is nothing to go back to
+        if ssh.is_remote_failure(status) {
+            self.lost = false;
+        }
+        let ended = match status.code() {
+            Some(code) => format!("ssh exited with status {code}"),
+            None => format!("ssh ended: {status}"),
+        };
+        (exit_code, if error == CLOSED { ended } else { format!("{ended}, {error}") })
+    }
+
+    // The end of this connection, though not of the client: `App` is about to make another one.
+    pub fn hang_up(&mut self) {
+        self.link.close();
+        *self.log_sink.lock().unwrap() = None;
+        // the decode thread stays, and the next session may well use the same window ids
+        #[cfg(windows)]
+        for wid in self.windows.keys() {
+            let mut packet = client_packet("window-destroy", "");
+            packet.main[1] = Yaml::Integer(*wid as i64);
+            let _ = self.decode_sender.send(packet);
+        }
+        self.stream.abort();
+    }
+
+    // The end of the client. The windows and the tray icon go first, since ssh is given a moment
+    // to deliver our goodbye.
+    pub fn close(self) {
+        self.link.close();
+        let stream = {
+            let client = self;
+            client.stream
+        };
+        if let Connection::Ssh(ssh) = stream {
+            ssh.finish();
+        }
     }
 
     // Send our `hello`. `reply` is `Some((challenge_response, client_salt))` on the second hello,
@@ -857,6 +938,9 @@ impl XpraClient {
             // read server-side as hello["encoding"]["window-icon"]; without it the server
             // sends no "window-icon" packets at all (it only ships icons as png).
             "window-icon": ["png"],
+            // milliseconds: once a window stops changing, the server replaces its last lossy picture
+            // with a lossless one, and never does if we leave this out (xpra server/source/encoding.py).
+            "auto_refresh_delay": 150,
         });
         #[cfg(windows)]
         {
@@ -1363,28 +1447,48 @@ impl XpraClient {
     fn write_json(&mut self, packet: Value) {
         // once we're on the way out, drop outgoing packets instead of failing on every one:
         // the event loop is winding down but still delivers queued input events.
-        if self.exit_code.is_some() {
+        if self.exit_code.is_some() || self.write_failed {
             return;
         }
         let packet_str = packet.to_string();
         let packet_data = packet_str.as_bytes();
         if let Err(e) = write_packet(&mut self.stream, packet_data) {
             // the server went away mid-write (broken pipe / reset): shut down cleanly rather
-            // than panicking. The reader thread may not have noticed yet, so tell the UI thread
-            // ourselves - `user_event` is the only place that can reach the `ActiveEventLoop`.
-            error!("failed to send packet to the server: {}", e);
-            self.exit_code = Some(self.connection_lost_code());
-            let _ = self.proxy.send_event(client_packet("connection-lost", &e.to_string()));
+            // than panicking. The reader thread is about to notice too, and it may have the
+            // server's reason yet to read - a `disconnect` is not a lost connection - so this
+            // only steps in if it does not. `user_event` is the only place that can reach the
+            // `ActiveEventLoop`, hence the packet.
+            debug!("failed to send packet to the server: {}", e);
+            self.write_failed = true;
+            let (proxy, link) = (self.proxy.clone(), self.link.clone());
+            let error = connection_error(&e);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(1));
+                if !link.is_closed() {
+                    let _ = proxy.send_event(client_packet("connection-lost", &error));
+                }
+            });
         }
     }
 
 
     pub fn start_read_loop(&mut self) {
         let proxy = self.proxy.clone();
-        let mut stream = self.stream.try_clone().unwrap();
+        let link = self.link.clone();
+        let mut stream = Counted { stream: self.stream.try_clone().unwrap(), link: link.clone() };
+        // the remote login scripts can print something ahead of the packets
+        let mut skip_text = matches!(self.stream, Connection::Ssh(_));
         thread::Builder::new().name("reader".to_string()).spawn(move || loop {
             let t0 = Instant::now();
-            let raw = match read_packet(&mut stream) {
+            let result = if std::mem::take(&mut skip_text) {
+                read_first_packet(&mut stream)
+            } else {
+                read_packet(&mut stream)
+            };
+            if link.is_closed() {
+                break;
+            }
+            let raw = match result {
                 Ok(raw) => raw,
                 Err(e) => {
                     // the server closed the connection (or died): hand the reason to the UI
@@ -1394,6 +1498,7 @@ impl XpraClient {
                     break;
                 }
             };
+            link.set_answered();
             let read_elapsed = t0.elapsed();
             // payload + out-of-band chunks: with `chunks` enabled the bulk of a draw packet
             // (the pixel data) arrives as a chunk rather than in the payload.
@@ -1421,10 +1526,27 @@ impl XpraClient {
     // The thread ends by itself once the event loop is gone (send_event then errors). Started at
     // startup-complete so we never ping before the session is up, and only when the server's
     // hello advertised the ping subsystem (`server_ping`).
+    // It also watches for a server that no longer answers them (see client/link.rs).
     fn start_ping_loop(&self) {
         let proxy = self.proxy.clone();
+        let link = self.link.clone();
+        let stream = self.stream.try_clone().unwrap();
+        let limits = self.limits;
+        let mut silence = Silence::new(limits.dead_pings);
         thread::Builder::new().name("ping".to_string()).spawn(move || loop {
-            thread::sleep(PING_INTERVAL);
+            thread::sleep(limits.ping);
+            if link.is_closed() {
+                break;
+            }
+            match silence.check(link.reads()) {
+                Pulse::Steady => {}
+                Pulse::Silent => { let _ = proxy.send_event(client_packet("server-silent", "yes")); }
+                Pulse::Back => { let _ = proxy.send_event(client_packet("server-silent", "no")); }
+                Pulse::Dead => {
+                    link.give_up(&stream, link::no_answer(limits.answer));
+                    break;
+                }
+            }
             if proxy.send_event(client_packet("send-ping", "")).is_err() {
                 break;
             }
@@ -1566,9 +1688,6 @@ impl XpraClient {
             "encoding-set" | "encodings" => self.process_encoding_set(&p),
             "startup-complete" => {
                 info!("startup complete!");
-                // every window the session already had has been sent by now: an empty one
-                // leaves nothing for a Dock icon to show
-                self.update_dock();
                 // the session is up: start pinging the server so it can track our latency -
                 // but only if it advertised the ping subsystem (see process_hello).
                 if !self.startup_complete {
@@ -1579,6 +1698,9 @@ impl XpraClient {
                         debug!("not sending pings: the server does not want them");
                     }
                 }
+                // every window the session already had has been sent by now: an empty one
+                // leaves nothing for a Dock icon to show
+                self.update_dock();
             }
             // `window-create` is what xpra 6.5 renamed `new-window` to; the fields are
             // unchanged. It also *replaces* `new-override-redirect`, which a server running with
@@ -1647,6 +1769,20 @@ impl XpraClient {
             // our own periodic ping, fired by the ping timer thread (start_ping_loop); "send-ping"
             // is a client-side packet type like "draw-decoded", not something on the wire.
             "send-ping" => self.send_ping(),
+            // ["server-silent", "yes" | "no"]: from that same thread, when the server stops
+            // answering and when it starts again.
+            "server-silent" => {
+                self.silent = p.get_str(1) == "yes";
+                if self.silent {
+                    warn!("the server is not responding");
+                } else {
+                    info!("the server is responding again");
+                }
+                for window in self.windows.values_mut() {
+                    window.set_responding(!self.silent);
+                }
+                self.update_tray();
+            }
             // one of our own log records, handed here by the remote logger (remote_logging.rs) to
             // be turned into a wire `logging` packet; "send-log" is client-side only, like above.
             "send-log" => self.send_log(p.get_i64(1), p.get_str(2)),
@@ -1685,11 +1821,11 @@ impl XpraClient {
             "clipboard-contents-none" => debug!("clipboard-contents-none"),
             "clipboard-pending-requests" => {} // server-side request count; nothing to render
             "clipboard-changed" => self.process_clipboard_changed(&p),
-            // ["tray-exit"]: the "Exit" item of the Windows system tray menu (see tray.rs). A
-            // client-side packet type like "send-ping": the tray's window procedure runs on the UI
+            // ["tray-exit"]: the "Disconnect" item of the Windows system tray menu, or another
+            // process's `--disconnect` (see tray.rs). A client-side packet type like "send-ping": the tray's window procedure runs on the UI
             // thread but has no `ActiveEventLoop`, so it posts this and the quit happens here.
             "tray-exit" => {
-                info!("exit requested from the system tray");
+                info!("asked to disconnect");
                 self.disconnect_and_quit(event_loop, "client exit");
             }
             // ["interrupt", name]: a signal (or a Windows console control event) caught by
@@ -1701,13 +1837,16 @@ impl XpraClient {
             }
             "disconnect" | "connection-close" => self.process_disconnect(event_loop, &p),
             "connection-lost" => {
-                // synthesized locally (see `client_packet`): the write path has already logged
-                // the error that got it here, so only log if this is the first we hear of it.
-                if self.exit_code.is_none() {
-                    warn!("connection lost: {}", p.get_str(1));
+                // synthesized locally (see `client_packet`), and to be expected once the server
+                // or the user has ended the session
+                if self.exit_code.is_some() {
+                    return;
                 }
-                let exit_code = self.connection_lost_code();
-                self.quit(event_loop, exit_code);
+                let (exit_code, reason) = self.why_lost(p.get_str(1));
+                warn!("connection lost: {reason}");
+                if !self.lost {
+                    self.quit(event_loop, exit_code);
+                }
             }
             "invalid-packet" => {
                 error!("invalid packet received: {}", p.get_str(1));
@@ -1963,6 +2102,12 @@ impl XpraClient {
                 if let Yaml::String(version_str) = version {
                     info!("server version {:?}", version_str);
                     self.server_version = version_str.to_string();
+                }
+                let session_name = yaml_hash_str(hello, "session_name".to_string());
+                if !session_name.is_empty() {
+                    info!("session name: {session_name:?}");
+                    self.session_name = session_name;
+                    self.update_tray();
                 }
                 // The server advertises the ping subsystem's own ping interval as `ping` (xpra
                 // server/subsystem/ping.py get_caps) - 0 when it was started with `--pings=0`,
@@ -2575,9 +2720,12 @@ impl XpraClient {
         // once the window does. On a reparenting X11 window manager the frame is not there yet
         // either, which leaves the offset at zero and this a no-op - the `Moved` event that
         // follows the reparenting is what reports the real origin there.
+        // ... and then kept on screen: the correction above moves the frame up by the height
+        // of the title bar, which for a window the server placed at the top of its virtual
+        // screen puts that title bar - the only handle the window has - out of reach.
         if decorated {
             if let Some(outer) = xpra_window.to_outer_position(px, py) {
-                xpra_window.window.set_outer_position(outer);
+                xpra_window.window.set_outer_position(xpra_window.on_screen_position(outer));
             }
         }
         Self::apply_window_metadata(&mut xpra_window, metadata);
@@ -2969,8 +3117,29 @@ impl XpraClient {
         self.update_dock();
     }
 
+    // Has the tray icon say which session it is for, and how that one is doing.
+    #[cfg(windows)]
+    pub fn update_tray(&mut self) {
+        let status = if !self.startup_complete {
+            if self.attempt > 0 { "reconnecting" } else { "connecting" }
+        } else if self.silent {
+            "not responding"
+        } else if self.windows.is_empty() {
+            "no window"
+        } else {
+            ""
+        };
+        if let Some(tray) = &mut self.tray {
+            tray.set_label(&tray::label(&self.session_name, &self.target, status));
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn update_tray(&mut self) {}
+
     // Shows the Dock icon while there is a window to bring forward (see client/dock.rs).
     fn update_dock(&mut self) {
+        self.update_tray();
         let visible = !self.windows.is_empty() || self.auth_dialog.is_some();
         if self.dock_visible != Some(visible) {
             debug!("dock icon {}", if visible { "shown" } else { "hidden" });
@@ -3114,7 +3283,7 @@ impl XpraClient {
 
     fn apply_window_metadata(window: &mut XpraWindow, update: WindowMetadataUpdate) {
         if let Some(title) = update.title {
-            window.window.set_title(&title);
+            window.set_title(title);
         }
         if let Some(decorations) = update.decorations {
             window.window.set_decorations(decorations && !window.override_redirect);
@@ -3358,6 +3527,7 @@ impl ApplicationHandler<Packet> for XpraClient {
                 Err(e) => warn!("system tray unavailable: {}", e),
             }
         }
+        self.update_tray();
         if !self.hello_sent {
             // measured here because this is the first callback that hands us an `ActiveEventLoop`,
             // which is what winit enumerates monitors through. Kept on `self` so the second hello
@@ -3378,6 +3548,10 @@ impl ApplicationHandler<Packet> for XpraClient {
                 info!("monitor {index} {:?}: {w}x{h} at {x},{y}{primary}", monitor.name);
             }
             self.start_read_loop();
+            // no limit on somebody typing a password for ssh, or deciding on a host key
+            if !(matches!(self.stream, Connection::Ssh(_)) && ssh::can_ask()) {
+                link::start_hello_timer(self.link.clone(), self.stream.try_clone().unwrap(), self.since, self.limits.answer);
+            }
             self.hello_sent = true;
             self.send_hello(None);
         }

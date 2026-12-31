@@ -8,12 +8,12 @@ For version updates, follow the complete checklist in [AGENTS.md](AGENTS.md).
 
 Proof-of-concept [Xpra](https://xpra.org/) client written in Rust, for MS Windows and Linux (X11 and Wayland).
 Not usable yet: `tcp`/`ssl`/`ws`/`wss` connections (`ssl`/`wss` verify certificates against the system trust
-store, with `--ssl-insecure` to opt out; there is still no way to trust a private CA — see
+store, or with `--verify-tls` against a given certificate, or not at all — see
 `README.md`), plus `ssh` (via a subprocess); no server/audio/clipboard support. Password
 authentication *is* supported (the `hmac+sha256` challenge digest only — see the `challenge` flow below and
 `README.md`). See `README.md` for known Linux/Wayland limitations (window positioning, override-redirect, NumLock
 — all downstream of Wayland not letting clients query/set absolute desktop position or create truly unmanaged
-windows). MS Windows has a system tray icon with an `Exit` menu entry, which doubles as the notification
+windows). MS Windows has a system tray icon with a `Disconnect` menu entry, which doubles as the notification
 backend (server notifications become tray balloons — `src/client/tray.rs`); Linux has no tray
 (StatusNotifierItem would need D-Bus, the XEmbed tray is X11-only) and therefore only logs notifications.
 
@@ -28,7 +28,7 @@ see `build.rs` under "Known repo quirks"; without one the build still succeeds, 
 ```shell
 cargo build
 ./target/debug/xpra HOST:PORT     # xpra.exe on Windows
-./target/debug/xpra wss://HOST:PORT/
+./target/debug/xpra wss://HOST[:PORT]/
 ./target/debug/xpra               # no argument: ask for the details (src/client/connect_dialog.rs)
 ./target/debug/xpra --help        # or -h: the target forms and the environment variables
 ./target/debug/xpra --version     # `CLIENT_VERSION` only (= the crate version)
@@ -69,10 +69,16 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     `protocol://host:port/path` URI. `Scheme` is one of `Tcp`/`Tls`/`WebSocket`/`WebSocketTls`/`Ssh`/`Socket`
     (`tcp`/`ssl`/`ws`/`wss`/`ssh`/`socket`); anything else is rejected. `socket:///absolute/path` and its bare
     `/absolute/path` shorthand put the pathname in `address` and leave `path` empty.
-    `host_only` strips the port for use as the TLS SNI/hostname argument (handles bracketed IPv6 correctly).
-    `Ssh` alone allows a `user@` authority prefix (→ `username`) and defaults the port to 22 if omitted (the other
-    schemes always require an explicit port); its `path` is stripped of the leading `/` since it's passed through
-    as a bare xpra display number, not a URI path.
+    `address` always ends in a port, bar for `Socket`: `with_port` checks the one given, or adds
+    `Scheme::default_port` - 80 for `ws` and 443 for `wss` (RFC 6455 section 3), 22 for `ssh`. `tcp`, `ssl` and a
+    bare `host` have none and are rejected with "missing port", since the standard library would call that an
+    "invalid socket address". The colons inside `[...]` are not a port; an unbracketed `::1:10000` is still
+    accepted, with the port after the last colon.
+    `host_only` strips the port, and the brackets of an IPv6 address, for use as the TLS SNI/hostname argument.
+    `Target::http_host` is what goes in the websocket `Host` header: without the port when it is the scheme's
+    default, as browsers write it, because a reverse proxy may match that header exactly.
+    `Ssh` alone allows a `user@` authority prefix (→ `username`); its `path` is stripped of the leading `/` since
+    it's passed through as a bare xpra display number, not a URI path.
   - `net/connection.rs`: `Connection` is an enum (`Tcp`/`Tls`/`WebSocket`/`WebSocketTls`/`Ssh`, plus Unix-only
     `Socket`) implementing
     `Read`/`Write` by dispatching to whichever transport is active, so the rest of the codebase (`io.rs`,
@@ -86,11 +92,13 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
   - `net/tls.rs`: `ssl://`/`wss://`, via `native-tls` (OpenSSL/Schannel/Security.framework) rather than a
     hand-rolled implementation — unlike WebSocket masking, TLS encryption is a real security boundary.
     The certificate chain and the hostname **are verified** against the platform trust store, which is what
-    `native-tls` does with no configuration at all; `--ssl-insecure` turns both off
-    (`danger_accept_invalid_certs`/`danger_accept_invalid_hostnames`), mirroring the go client's flag of the same
-    name, and `main::connect` rejects that flag on a target that is not `ssl://`/`wss://`. There is still no way
-    to trust a private CA, so that flag is the only escape hatch for the self-signed certificates xpra servers
-    commonly use; see `README.md`. `SharedTlsStream` wraps the single
+    `native-tls` does with no configuration at all. `--verify-tls` (`tls::Verify`) changes that, and
+    `main::connect` rejects it on a target that is not `ssl://`/`wss://`: `=PATH` trusts the certificates in that
+    file **instead of** the platform's (`disable_built_in_roots`), for a private CA or a self-signed certificate,
+    and still verifies the hostname; `=false` turns both checks off
+    (`danger_accept_invalid_certs`/`danger_accept_invalid_hostnames`). The file is read while parsing the command
+    line. It is PEM, or DER if it is not UTF-8: `Certificate::stack_from_pem` must not see the latter, since it
+    panics on Windows. `SharedTlsStream` wraps the single
     `TlsStream` in an `Arc<Mutex<_>>` so the reader thread and the UI thread (writer) can share it — a single TLS
     session isn't safe for concurrent use by two threads (see xpra's own `SSLSocketConnection`, which hits the
     same OpenSSL issue). The socket is put in **true non-blocking mode**, not a read *timeout* on an otherwise-
@@ -104,6 +112,10 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     over the underlying stream (`TcpStream` for `ws://`, `SharedTlsStream` for `wss://`) via the `CloneableStream`
     trait, whose `write_frame` is what routes TLS writes through the atomic `SharedTlsStream::write_all` above.
     Requires a `Sec-WebSocket-Protocol: binary` header for the xpra server to accept the upgrade.
+    When the upgrade is refused, `refusal` adds the first line of the response's body to the error, which is often
+    the only place with the reason: only for `text/plain` with a `Content-Length`, at most 1024 bytes, stopping at
+    the end of that line rather than waiting for the rest, and without control characters, since it ends up in a
+    terminal.
     `WebSocketStream` buffers one reassembled (defragmented) message at a time and serves it through `Read`,
     transparently answering pings.
   - `net/sha1.rs`: a self-contained SHA1 (only used for the websocket accept-hash, not security-sensitive) — has
@@ -135,13 +147,20 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     their own `Arc<Mutex<_>>` purely so `try_clone()` can hand the reader thread its own handle; unlike
     `SharedTlsStream` these two mutexes are never actually contended, since stdin and stdout are independent pipes
     (only the UI thread ever locks `stdin`, only the reader thread ever locks `stdout`). The spawned `Child` is
-    moved into a dedicated reaper thread that blocks on `child.wait()`, since `Child::drop` neither kills nor
-    waits on the process and would otherwise leave a zombie once ssh exits. Authentication must not require
+    kept, for its exit status (`exit_status`, what the reader reports instead of a bare end of file) and so that
+    `finish`/`kill` can end it: closing `stdin` is the polite way, and a kill follows if that is not enough.
+    On Windows it is also put in a job object (`net/job.rs`) with `KILL_ON_JOB_CLOSE`, one per ssh, so that it
+    and the `ProxyCommand` it starts die with the client even when that is killed. `is_remote_failure` is what
+    `--reconnect` stops at: a status that comes from the remote command. 255 (1 for plink) is ssh's own, and
+    so is the -1 that the ssh of Windows ends with when it loses a connection it had.
+    Authentication must not require
     interactive stdin (it carries the xpra protocol); host-key/password prompts still work since OpenSSH reads
     those from the controlling terminal, not stdin — ssh's stderr is inherited so such prompts/errors are visible.
+    On Windows without a visible console (`can_ask`) nobody would see one, so `-oBatchMode=yes` is added.
   - `net/io.rs`: packet framing over a `Connection` — 8-byte header (`'P'` magic, flags byte where bit 2 must be
     `FLAGS_YAML`, compression byte, chunk byte, 4-byte big-endian payload length) followed by the payload, written
-    as a single `Connection::write_all` call. We write only YAML-encoded, uncompressed, unchunked packets (the
+    as a single `Connection::write_all` call. Over ssh the first packet is read with `read_first_packet`, which
+    skips (and logs) what the login shell printed ahead of it, up to 64K. We write only YAML-encoded, uncompressed, unchunked packets (the
     header's compression/chunk bytes are always 0 outbound), and reject a non-YAML main packet on read.
     **Out-of-band chunks are supported inbound** (hello capability `chunks: true`): rather than base64-inlining a
     large binary item into the YAML payload, the server sends it as its own packet whose header's chunk byte is
@@ -561,7 +580,7 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
       terminated regardless of the answer, so there the goodbye is a race rather than a guarantee. No new
       crate or feature: `Win32_System_Console` is already enabled for the logger's ANSI setup.
   - `tray.rs` (Windows-only, `#[cfg(windows)]`): the notification-area icon, its right-click menu (a greyed
-    header naming the session, a separator, `Exit`) and the balloon notifications it raises. Hand-rolled on
+    header naming the session, a separator, `Disconnect`) and the balloon notifications it raises. Hand-rolled on
     `Shell_NotifyIconW` via the `windows` crate
     Media Foundation already pulls in — no new crate, just the `Win32_UI_Shell`/`Win32_UI_WindowsAndMessaging`/
     `Win32_System_LibraryLoader`/`Win32_Graphics_Gdi` features (that last one only because `WNDCLASSW` and
@@ -571,7 +590,7 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     (`0` = any window of the calling thread; dispatch goes to *that window's* class wndproc, ours not winit's),
     waiting in `MsgWaitForMultipleObjectsEx(.., QS_ALLINPUT, ..)`, which wakes on the shell's posted callback.
     So `Tray::new` is called from `XpraClient::resumed` on the UI thread and winit pumps it for free. The wndproc
-    can't reach the `ActiveEventLoop` that `quit` needs, so `Exit` posts a synthesized client-side `tray-exit`
+    can't reach the `ActiveEventLoop` that `quit` needs, so `Disconnect` posts a synthesized client-side `tray-exit`
     packet through the `EventLoopProxy` — same pattern as `send-ping`/`draw-decoded`. The wndproc must never call
     `PostQuitMessage`: it shares winit's message queue.
     (2) the window is a never-shown *top-level* window, **not** `HWND_MESSAGE` — message-only windows don't
@@ -579,6 +598,9 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     `TrackPopupMenu` runs a nested modal loop, so the session stops repainting while the menu is open; that is
     normal for a native app, not a bug. Cleanup is `impl Drop` (`NIM_DELETE` + `DestroyWindow`), which runs
     because `main::run` holds the `XpraClient` in a local and drops it on return, on the UI thread.
+    The label (tooltip and menu) is `label(session_name, target, status)`, set by `XpraClient::update_tray`. The
+    hidden window's *title* is the target, which is how `--disconnect=TARGET` (`tray::disconnect`) finds the
+    client to post `WM_DISCONNECT` to.
     **Notifications** ride on the same icon and are therefore Windows-only: `show_notification` /
     `close_notification` are `Shell_NotifyIconW(NIM_MODIFY, ..)` with `NIF_INFO` set on a *copy* of the stored
     `NOTIFYICONDATAW` (the stored one keeps the `NIF_ICON|NIF_MESSAGE|NIF_TIP` flags the `TaskbarCreated`
@@ -593,6 +615,13 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     landing in the Action Center rather than on screen is not a bug. `client.rs`'s `process_notify_show` still
     logs every notification on every platform (that log line is also what remote logging sends the server); the
     tray call is an extra `#[cfg(windows)]` step after it.
+  - `link.rs`: **is anybody at the other end?** The reader counts the bytes it gets (`Counted`) and the ping loop
+    compares: 3 pings (15 s) without a single one is `Silent` (windows and tray say *not responding*), 12 (60 s)
+    is `Dead`. `start_hello_timer` gives the server 60 s for its first packet. `--timeout` changes all of these
+    (`Limits`), and adds the only limit there is on connecting itself (`connect_within`, main.rs). Both end in `give_up`, which records
+    the verdict and calls `Connection::abort`, since the reader or the UI thread may be blocked on that very
+    connection; the reader then fails and reports the verdict. **On Windows `shutdown` alone does not wake a call
+    that is already blocked**, hence the `CancelIoEx` in `abort_tcp` (`net/connection.rs`).
   - `dock.rs` (macOS only; a no-op elsewhere): the client is in the Dock and the app switcher only while it
     has a window to show — `update_dock` in `client.rs` switches AppKit's activation policy between
     `Regular` and `Accessory` on every window map/unmap, on the auth dialog, and at `startup-complete`
@@ -700,6 +729,10 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     passes it the dialog's softbuffer `Context` and the collected username/password, and **calls `resumed` on it
     by hand**: winit only fires `resumed` once, back when the dialog was up.
 
+  With `--reconnect=yes`, a client whose connection was `lost` is replaced instead of ending the process
+  (`replace_client`/`connect_again`): `retry_delay` spaces 24 attempts over about 10 minutes, each made on a worker
+  thread that ends in `connect-result` like the dialog's. The windows are not kept, the server sends them again.
+
   `XpraClient::username`/`password` are `None` on the command-line path; when the dialog filled them in, the
   username overrides the environment's in `hello` and the password is the first source `process_challenge` tries.
 
@@ -733,7 +766,7 @@ of which exists on the wire — and send it to the UI thread through the usual `
 reason and exits. The decode thread just breaks out of its loop when its `mpsc` channel closes (UI thread gone) —
 a killed server used to abort here with `RecvError`.
 
-A shutdown we *chose* — the Windows tray's `Exit` item, or an interrupt caught by `client/signals.rs` — goes
+A shutdown we *chose* — the Windows tray's `Disconnect` item, or an interrupt caught by `client/signals.rs` — goes
 through `disconnect_and_quit`, which tells the server why (`["connection-close", reason]`, the packet formerly
 known as `disconnect`) and exits with `Ok`. The packet has to be written **before** `quit`, which sets
 `exit_code` and thereby turns `write_json` into a no-op. Nothing has to flush it: writes are synchronous
@@ -746,8 +779,8 @@ outgoing packets, since the event loop keeps delivering queued input events on i
 
 `src/exit_codes.rs` mirrors the subset of xpra's own `ExitCode` (`xpra/exit_codes.py`) that we can produce, so
 wrapper scripts see the same values as with the python client: `ConnectionFailed`(18) for anything that fails
-before there is a session (connect refused, ws handshake, garbage from a non-xpra peer, kicked out before
-`startup-complete`), `SslFailure`(16)/`SshFailure`(8) for those transports' setup, `ConnectionLost`(1) once the
+before there is a session (connect refused, no answer in 60 seconds, ws handshake, garbage from a non-xpra peer, kicked out before
+`startup-complete`), `SslFailure`(16)/`SshFailure`(8) for those transports' setup (for ssh, whenever it ends before `startup-complete`), `ConnectionLost`(1) once the
 session was up, `PacketFailure`(9) for an unparseable packet mid-session, `AuthenticationFailed`(28),
 `MmapTokenFailure`(10) for a shared-memory area the server wrote a wrong token into (see `client/mmap.rs`),
 `ArgumentMismatch`(34) for a bad command line, and `Ok`(0) for a plain server-sent `disconnect`. The

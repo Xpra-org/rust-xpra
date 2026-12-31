@@ -1,7 +1,7 @@
 extern crate alloc;
 
 use std::env;
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -9,7 +9,8 @@ use std::process;
 use std::sync::Arc;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
-use log::{debug, error, info, LevelFilter};
+use std::time::{Duration, Instant};
+use log::{debug, error, info, warn, LevelFilter};
 use softbuffer::Context;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
@@ -25,9 +26,12 @@ use xpra::net::{ssh, tls, websocket};
 mod client;
 use client::client::{client_packet, XpraClient};
 use client::connect_dialog::{ConnectAction, ConnectDetails, ConnectDialog};
+use client::link::Limits;
 use client::mmap::MmapArea;
 use client::remote_logging::{self, LogSink};
 use client::signals;
+#[cfg(windows)]
+use client::tray::{self, Tray};
 
 
 // `-v` / `-vv` raise the log level. This is read straight from `argv` because the logger has to
@@ -68,27 +72,40 @@ Targets:
   HOST:PORT                           plain tcp, the same as tcp://HOST:PORT/
   tcp://HOST:PORT/                    plain tcp
   ssl://HOST:PORT/                    tcp with TLS
-  ws://HOST:PORT/                     websocket over http
-  wss://HOST:PORT/                    websocket over https
+  ws://HOST[:PORT]/                   websocket over http (port 80 by default)
+  wss://HOST[:PORT]/                  websocket over https (port 443 by default)
   ssh://[USER@]HOST[:PORT]/[DISPLAY]  tunnel through the system 'ssh' (port 22 by default,
                                       see --remote-xpra)
   socket:///ABSOLUTE/PATH             Unix-domain socket (Unix only)
   /ABSOLUTE/PATH                      shorthand for socket:///ABSOLUTE/PATH (Unix only)
 
 ssl:// and wss:// verify the server's certificate chain and hostname against the
-system trust store. There is no way to trust a private CA yet, so a self-signed
-certificate needs --ssl-insecure.
+system trust store, or against the certificate given with --verify-tls.
 
 Options:
   -h, --help                          show this help and exit
       --version                       show the version and exit
   -v, -vv                             log debug, or trace, instead of just info
-      --ssl-insecure                  connect to an ssl:// or wss:// server without
-                                      verifying its certificate or hostname
+      --verify-tls=PATH               verify an ssl:// or wss:// server against the
+                                      certificates in this file, not the system's
+      --verify-tls=false              verify neither its certificate nor its hostname
       --remote-xpra=PATH              the xpra to run on the remote host of an ssh://
                                       target, when it is not on the login shell's PATH
       --ssh=COMMAND                   the ssh to run for an ssh:// target, with its own
-                                      options, e.g. a ProxyCommand; quotes group words
+                                      options, e.g. a ProxyCommand. Each option is a word
+                                      of its own; one with spaces goes in quotes (below)
+      --timeout=SECONDS               give up on a server that has not answered in this
+                                      time, connecting included, and on a session that
+                                      has gone quiet for as long (60 by default, with no
+                                      limit of our own on connecting)
+      --reconnect=yes                 when the connection is lost, connect again with the
+                                      same arguments, for about 10 minutes. Not when the
+                                      server ends the session (no by default)
+      --disconnect=TARGET             have the client running with this TARGET disconnect,
+                                      and wait for it to end (MS Windows only)
+
+Example, on MS Windows, of an ssh with several options and spaces in the paths:
+  --ssh=\"'C:\\Program Files\\X\\ssh.exe' -oBatchMode=yes '-oProxyCommand=\\\"C:\\Program Files\\X\\relay.exe\\\" %h %p'\"
 
 Environment:
   XPRA_PASSWORD     the session password, used to answer the server's authentication
@@ -122,13 +139,19 @@ fn program_name(args: &[String]) -> &str {
 struct Options {
     // the target as the user typed it; `None` means the connection dialog collects one instead.
     target: Option<String>,
-    // `--ssl-insecure`: connect to an `ssl://`/`wss://` server without verifying its certificate
-    // chain or hostname. Off by default - see net::tls.
-    ssl_insecure: bool,
+    // `--verify-tls=PATH` or `=false`: what the certificate and hostname of an `ssl://`/`wss://`
+    // server are verified against. The system trust store by default - see net::tls.
+    verify_tls: tls::Verify,
     // `--remote-xpra=PATH`: the xpra to run on the far end of an `ssh://` target, for a server
     // that is not on the remote login shell's PATH; `--ssh=COMMAND`: the ssh to run, with its
     // own options - see net::ssh.
     ssh: ssh::Settings,
+    // `--timeout=SECONDS`: see `connect_within` and client::link::Limits.
+    timeout: Option<Duration>,
+    // `--reconnect=yes`: make another connection when one is lost.
+    reconnect: bool,
+    // `--disconnect=TARGET`: don't connect to anything, end the client that is connected there.
+    disconnect: Option<Target>,
 }
 
 // Options and the target may come in either order, and there is at most one target. Unlike the
@@ -140,7 +163,10 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         match arg.as_str() {
             // dealt with before this runs, but they are still valid arguments:
             "-h" | "--help" | "--version" | "-v" | "-vv" => {}
-            "--ssl-insecure" => options.ssl_insecure = true,
+            _ if arg.starts_with("--verify-tls=") => {
+                options.verify_tls = tls::Verify::parse(&arg["--verify-tls=".len()..])
+                    .map_err(|e| format!("--verify-tls: {e}"))?;
+            }
             _ if arg.starts_with("--remote-xpra=") => {
                 let path = arg["--remote-xpra=".len()..].to_string();
                 if path.is_empty() {
@@ -151,6 +177,19 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             _ if arg.starts_with("--ssh=") => {
                 let command = ssh::split_command(&arg["--ssh=".len()..]).map_err(|e| format!("--ssh: {e}"))?;
                 options.ssh.command = Some(command);
+            }
+            _ if arg.starts_with("--timeout=") => {
+                let seconds = &arg["--timeout=".len()..];
+                match seconds.parse::<u32>() {
+                    Ok(seconds) if seconds > 0 => options.timeout = Some(Duration::from_secs(seconds.into())),
+                    _ => return Err(format!("--timeout takes a number of seconds, not {seconds:?}")),
+                }
+            }
+            "--reconnect=yes" => options.reconnect = true,
+            "--reconnect=no" => options.reconnect = false,
+            _ if arg.starts_with("--disconnect=") => {
+                let target = parse_target(&arg["--disconnect=".len()..]).map_err(|e| format!("--disconnect: {e}"))?;
+                options.disconnect = Some(target);
             }
             _ if arg.starts_with('-') => return Err(format!("unrecognized option {:?}", arg)),
             _ => match &options.target {
@@ -186,11 +225,15 @@ fn run(log_sink: LogSink) -> ExitCode {
             return ExitCode::ArgumentMismatch;
         }
     };
-    let ssl_insecure = options.ssl_insecure;
+    if let Some(target) = &options.disconnect {
+        return disconnect(target);
+    }
+    let verify_tls = options.verify_tls.clone();
     let ssh_settings = options.ssh.clone();
     // with a target on the command line we connect before doing anything else, so that a bad
     // address is reported (and exited on) without ever opening a window. With no argument, the
     // connection dialog collects one instead - see AppState below.
+    let since = Instant::now();
     let session = match &options.target {
         Some(target_str) => {
             let target = match parse_target(target_str) {
@@ -201,7 +244,7 @@ fn run(log_sink: LogSink) -> ExitCode {
                     return ExitCode::ArgumentMismatch;
                 }
             };
-            match connect(&target, ssl_insecure, &ssh_settings) {
+            match connect_within(options.timeout, target, verify_tls.clone(), ssh_settings.clone()) {
                 Ok(connection) => Some((connection, target_str.clone())),
                 Err((exit_code, message)) => {
                     error!("{}", message);
@@ -229,11 +272,14 @@ fn run(log_sink: LogSink) -> ExitCode {
     let mmap = MmapArea::create().map(Arc::new);
     XpraClient::start_draw_decode_loop(proxy.clone(), decode_rx, mmap.clone());
 
-    // Ctrl-C (and SIGTERM/SIGHUP on Unix) ends the session the way the tray's "Exit" item
+    // Ctrl-C (and SIGTERM/SIGHUP on Unix) ends the session the way the tray's "Disconnect" item
     // does, rather than killing the process under a live connection - see client/signals.rs.
     signals::install(proxy.clone());
 
-    let mut app = App::new(proxy, decode_tx, log_sink, mmap, ssl_insecure, ssh_settings);
+    let mut app = App::new(proxy, decode_tx, log_sink, mmap, verify_tls, ssh_settings);
+    app.reconnect = options.reconnect;
+    app.timeout = options.timeout;
+    app.since = since;
     if let Some((connection, target)) = session {
         // args[1] as typed, rather than the parsed target: it is what the user will recognise in
         // the system tray's tooltip and menu header (see client/tray.rs).
@@ -243,7 +289,27 @@ fn run(log_sink: LogSink) -> ExitCode {
         error!("event loop error: {}", e);
         return ExitCode::InternalError;
     }
-    app.exit_code()
+    let exit_code = app.exit_code();
+    if let AppState::Session(client) = app.state {
+        client.close();
+    }
+    exit_code
+}
+
+#[cfg(windows)]
+fn disconnect(target: &Target) -> ExitCode {
+    match tray::disconnect(target) {
+        Ok(0) => error!("no client is running with that target"),
+        Ok(_) => return ExitCode::Ok,
+        Err(message) => error!("{message}"),
+    }
+    ExitCode::Failure
+}
+
+#[cfg(not(windows))]
+fn disconnect(_target: &Target) -> ExitCode {
+    error!("--disconnect is only for MS Windows: send the client a SIGTERM instead");
+    ExitCode::ArgumentMismatch
 }
 
 
@@ -265,9 +331,9 @@ struct App {
     // process and shared with the decode thread. It depends on nothing but its own size, so it is
     // ready before we know whether the target came from the command line or from the dialog.
     mmap: Option<Arc<MmapArea>>,
-    // `--ssl-insecure`, applied to whatever the dialog ends up connecting to (the flag is given
+    // `--verify-tls`, applied to whatever the dialog ends up connecting to (the option is given
     // before the protocol is picked, so `connect` is what rejects it on a non-TLS target).
-    ssl_insecure: bool,
+    verify_tls: tls::Verify,
     // `--remote-xpra` and `--ssh`, the same way: the dialog can pick `ssh`, and `connect` rejects
     // them on a target that is not one.
     ssh_settings: ssh::Settings,
@@ -275,6 +341,15 @@ struct App {
     // worker thread hands the outcome back on (see start_connect / finish_connect).
     pending: Option<ConnectDetails>,
     connect_rx: Option<Receiver<Result<Connection, (ExitCode, String)>>>,
+    // `--timeout`, and when the last connection attempt began
+    timeout: Option<Duration>,
+    since: Instant,
+    // `--reconnect`, and what outlives the client whose connection was lost while there is none:
+    // which attempt this is, the name of the session and the tray icon.
+    reconnect: bool,
+    retry: Option<(u32, String)>,
+    #[cfg(windows)]
+    tray: Option<Tray>,
     // set when the dialog is cancelled or cannot be shown; the session's own exit code wins.
     exit_code: Option<ExitCode>,
 }
@@ -290,9 +365,17 @@ enum AppState {
 // it to tell the UI thread that its result is waiting on the channel.
 const CONNECT_RESULT: &str = "connect-result";
 
+// `--reconnect`: 1, 2, 4, 8, 16 and then 30 seconds apart, which makes some 10 minutes. Attempts
+// are counted, rather than the time, so that a laptop that was asleep still gets them all.
+const MAX_ATTEMPTS: u32 = 24;
+
+fn retry_delay(attempt: u32) -> Duration {
+    Duration::from_secs(1 << (attempt - 1).min(5)).min(Duration::from_secs(30))
+}
+
 impl App {
     fn new(proxy: EventLoopProxy<Packet>, decode_sender: Sender<Packet>, log_sink: LogSink,
-           mmap: Option<Arc<MmapArea>>, ssl_insecure: bool, ssh_settings: ssh::Settings) -> Self {
+           mmap: Option<Arc<MmapArea>>, verify_tls: tls::Verify, ssh_settings: ssh::Settings) -> Self {
         App {
             state: AppState::Prompt(None),
             context: None,
@@ -300,10 +383,16 @@ impl App {
             decode_sender,
             log_sink,
             mmap,
-            ssl_insecure,
+            verify_tls,
             ssh_settings,
             pending: None,
             connect_rx: None,
+            timeout: None,
+            since: Instant::now(),
+            reconnect: false,
+            retry: None,
+            #[cfg(windows)]
+            tray: None,
             exit_code: None,
         }
     }
@@ -321,10 +410,16 @@ impl App {
             self.decode_sender.clone(),
             self.log_sink.clone(),
             target,
-            self.mmap.clone(),
+            // its file is gone once a server has had it, so it cannot be offered to another one
+            self.mmap.clone().filter(|_| self.retry.is_none()),
         );
         client.username = username;
         client.password = password;
+        client.reconnect = self.reconnect;
+        if let Some(limit) = self.timeout {
+            client.limits = Limits::within(limit);
+            client.since = self.since;
+        }
         client
     }
 
@@ -413,7 +508,7 @@ impl App {
                 info!("connection cancelled");
                 self.quit(event_loop, ExitCode::Ok);
             }
-            ConnectAction::Connect(details) => self.start_connect(details),
+            ConnectAction::Connect(details) => self.start_connect(details, Duration::ZERO),
         }
     }
 
@@ -421,7 +516,7 @@ impl App {
     // out, and ssh may be waiting on a host-key confirmation), and the UI thread must keep drawing
     // the dialog. The outcome comes back the way the pinentry and decode threads report theirs -
     // over a channel, with a synthesized client-side packet to wake the UI thread up.
-    fn start_connect(&mut self, details: ConnectDetails) {
+    fn start_connect(&mut self, details: ConnectDetails, delay: Duration) {
         let target = match parse_target(&details.uri) {
             Ok(target) => target,
             Err(message) => {
@@ -439,10 +534,13 @@ impl App {
         self.connect_rx = Some(rx);
         self.pending = Some(details);
         let proxy = self.proxy.clone();
-        let ssl_insecure = self.ssl_insecure;
+        let verify_tls = self.verify_tls.clone();
         let ssh_settings = self.ssh_settings.clone();
+        let timeout = self.timeout;
+        self.since = Instant::now() + delay;
         thread::Builder::new().name("connect".to_string()).spawn(move || {
-            let _ = tx.send(connect(&target, ssl_insecure, &ssh_settings));
+            thread::sleep(delay);
+            let _ = tx.send(connect_within(timeout, target, verify_tls, ssh_settings));
             let _ = proxy.send_event(client_packet(CONNECT_RESULT, ""));
         }).unwrap();
     }
@@ -453,6 +551,11 @@ impl App {
         };
         match rx.try_recv() {
             Ok(Ok(connection)) => self.start_session(event_loop, connection, details),
+            Ok(Err((_exit_code, message))) if self.retry.is_some() => {
+                warn!("{message}");
+                let (attempt, session_name) = self.retry.take().unwrap_or_default();
+                self.connect_again(event_loop, attempt + 1, session_name, details);
+            }
             Ok(Err((_exit_code, message))) => {
                 // unlike the command-line path this is not fatal: report it in the dialog and let
                 // the user correct the details and try again.
@@ -470,12 +573,55 @@ impl App {
         // hand over the dialog's softbuffer context rather than making a second one; dropping the
         // dialog below closes its window.
         client.softbuffer_ctx = self.context.take();
+        if let Some((attempt, session_name)) = self.retry.take() {
+            client.attempt = attempt;
+            client.session_name = session_name;
+            #[cfg(windows)]
+            { client.tray = self.tray.take(); }
+        }
         self.state = AppState::Session(client);
         // winit only calls `resumed` once, at startup - by which time we were still showing the
         // dialog - so the client's own startup (read loop, hello, system tray) happens here.
         if let AppState::Session(client) = &mut self.state {
             client.resumed(event_loop);
         }
+    }
+
+    // `--reconnect`: the client has lost its connection. Its windows close, and the server sends
+    // them again to the next one; what is kept is the tray icon, the only sign of it meanwhile.
+    fn replace_client(&mut self, event_loop: &ActiveEventLoop) {
+        let AppState::Session(mut client) = std::mem::replace(&mut self.state, AppState::Prompt(None)) else {
+            return;
+        };
+        client.hang_up();
+        self.context = client.softbuffer_ctx.take();
+        #[cfg(windows)]
+        { self.tray = client.tray.take(); }
+        let details = ConnectDetails {
+            uri: client.target.clone(),
+            username: client.username.take(),
+            password: client.password.take(),
+        };
+        // the attempts start over with every session that was up
+        let attempt = if client.startup_complete { 1 } else { client.attempt + 1 };
+        self.connect_again(event_loop, attempt, client.session_name.clone(), details);
+    }
+
+    fn connect_again(&mut self, event_loop: &ActiveEventLoop, attempt: u32, session_name: String,
+                     details: ConnectDetails) {
+        if attempt > MAX_ATTEMPTS {
+            error!("giving up on reconnecting");
+            self.quit(event_loop, ExitCode::ConnectionLost);
+            return;
+        }
+        let delay = retry_delay(attempt);
+        info!("reconnecting in {} seconds, attempt {attempt} of {MAX_ATTEMPTS}", delay.as_secs());
+        #[cfg(windows)]
+        if let Some(tray) = &mut self.tray {
+            tray.set_label(&tray::label(&session_name, &details.uri, "reconnecting"));
+        }
+        self.retry = Some((attempt, session_name));
+        self.start_connect(details, delay);
     }
 }
 
@@ -492,14 +638,21 @@ impl ApplicationHandler<Packet> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, packet: Packet) {
         if let AppState::Session(client) = &mut self.state {
             client.user_event(event_loop, packet);
+            if client.lost {
+                self.replace_client(event_loop);
+            }
             return;
         }
         // nothing generates packets before there is a session, bar the connect worker and the
-        // interrupt handler - which has no session to say goodbye to, so it just ends the dialog:
+        // interrupt handler - which has no session to say goodbye to, so it just ends the dialog.
+        // Between two connections there is the tray icon as well:
         if packet.len() > 0 && packet.get_str(0) == CONNECT_RESULT {
             self.finish_connect(event_loop);
         } else if packet.len() > 0 && packet.get_str(0) == signals::INTERRUPT {
             info!("caught {}", packet.get_str(1));
+            self.quit(event_loop, ExitCode::Ok);
+        } else if packet.len() > 0 && packet.get_str(0) == "tray-exit" {
+            info!("asked to disconnect");
             self.quit(event_loop, ExitCode::Ok);
         } else {
             debug!("ignoring {:?} received before the session started", packet);
@@ -516,33 +669,65 @@ impl ApplicationHandler<Packet> for App {
 }
 
 
+// Resolving the name and connecting are reported apart: the first points at DNS (or a typo), the
+// second at a firewall, a proxy or a server that is not running.
+fn tcp_connect(address: &str) -> Result<TcpStream, String> {
+    let addresses: Vec<SocketAddr> = address.to_socket_addrs()
+        .map_err(|e| format!("failed to resolve {address:?}: {e}"))?
+        .collect();
+    debug!("{address:?} resolves to {addresses:?}");
+    let stream = TcpStream::connect(&addresses[..])
+        .map_err(|e| format!("failed to connect to {address:?} {addresses:?}: {e}"))?;
+    debug!("connected to {address:?}");
+    Ok(stream)
+}
+
+// `connect`, but for no longer than `--timeout`. It gets a thread of its own, that is left behind
+// when the time is up: nothing can interrupt a name lookup, and this way there is one limit for
+// that, the tcp connection and the tls and websocket handshakes together. If it does get through
+// later, nobody is there to receive the connection, which closes it.
+fn connect_within(limit: Option<Duration>, target: Target, verify_tls: tls::Verify, ssh_settings: ssh::Settings)
+                  -> Result<Connection, (ExitCode, String)> {
+    let Some(limit) = limit else {
+        return connect(&target, &verify_tls, &ssh_settings);
+    };
+    let address = target.address.clone();
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+        let _ = tx.send(connect(&target, &verify_tls, &ssh_settings));
+    });
+    rx.recv_timeout(limit).unwrap_or_else(|_| {
+        Err((ExitCode::ConnectionFailed, format!("failed to connect to {address:?} in {} seconds", limit.as_secs())))
+    })
+}
+
 // Failures here mean we never had a session at all, so they map to the "failed to connect"
 // family of exit codes rather than `ConnectionLost`.
-fn connect(target: &Target, ssl_insecure: bool, ssh_settings: &ssh::Settings)
+fn connect(target: &Target, verify_tls: &tls::Verify, ssh_settings: &ssh::Settings)
            -> Result<Connection, (ExitCode, String)> {
     // there is nothing to skip verifying on a connection that has no certificate: say so rather
     // than let the option pass unnoticed. The dialog reports this the same way it reports a bad
     // host, since the protocol is only picked once the flag has already been given.
-    if ssl_insecure && !matches!(target.scheme, Scheme::Tls | Scheme::WebSocketTls) {
+    if !matches!(verify_tls, tls::Verify::System) && !matches!(target.scheme, Scheme::Tls | Scheme::WebSocketTls) {
         return Err((ExitCode::ArgumentMismatch,
-                    "--ssl-insecure only applies to ssl:// and wss:// connections".to_string()));
+                    "--verify-tls only applies to ssl:// and wss:// connections".to_string()));
     }
     // likewise: only the ssh transport runs ssh, or anything on the remote host.
     if ssh_settings.is_set() && target.scheme != Scheme::Ssh {
         let option = if ssh_settings.command.is_some() { "--ssh" } else { "--remote-xpra" };
         return Err((ExitCode::ArgumentMismatch, format!("{option} only applies to ssh:// connections")));
     }
-    let tcp_connect = || {
-        TcpStream::connect(&target.address).map_err(|e| {
-            (ExitCode::ConnectionFailed, format!("failed to connect to {:?}: {}", target.address, e))
-        })
-    };
+    let tcp_connect = || tcp_connect(&target.address).map_err(|e| (ExitCode::ConnectionFailed, e));
     let tls_connect = |stream| {
-        tls::connect(stream, host_only(&target.address), ssl_insecure).map_err(|e| {
-            // a self-signed certificate is the likely cause on an xpra server, and there is no way
-            // to trust a private CA yet, so point at the one option that gets past it.
-            let hint = if ssl_insecure { "" } else { " (--ssl-insecure skips verification)" };
-            (ExitCode::SslFailure, format!("tls handshake failed: {}{}", e, hint))
+        let host = host_only(&target.address);
+        tls::connect(stream, host, verify_tls).inspect(|_| debug!("tls handshake with {host:?} done")).map_err(|e| {
+            // a private CA or a self-signed certificate is the likely cause on an xpra server, so
+            // point at the option that trusts one.
+            let hint = match verify_tls {
+                tls::Verify::System => " (--verify-tls=PATH trusts the certificate in a file)",
+                _ => "",
+            };
+            (ExitCode::SslFailure, format!("tls handshake with {host:?} failed: {e}{hint}"))
         })
     };
     // the websocket handshake is generic over the underlying stream (tcp or tls), so it can't
@@ -552,12 +737,12 @@ fn connect(target: &Target, ssl_insecure: bool, ssh_settings: &ssh::Settings)
         Scheme::Tcp => Ok(Connection::Tcp(tcp_connect()?)),
         Scheme::Tls => Ok(Connection::Tls(tls_connect(tcp_connect()?)?)),
         Scheme::WebSocket => {
-            let ws = websocket::connect(tcp_connect()?, &target.address, &target.path).map_err(ws_error)?;
+            let ws = websocket::connect(tcp_connect()?, target.http_host(), &target.path).map_err(ws_error)?;
             Ok(Connection::WebSocket(ws))
         }
         Scheme::WebSocketTls => {
             let tls_stream = tls_connect(tcp_connect()?)?;
-            let ws = websocket::connect(tls_stream, &target.address, &target.path).map_err(ws_error)?;
+            let ws = websocket::connect(tls_stream, target.http_host(), &target.path).map_err(ws_error)?;
             Ok(Connection::WebSocketTls(ws))
         }
         Scheme::Ssh => {
@@ -607,12 +792,12 @@ mod tests {
     #[test]
     fn options_and_target_come_in_either_order() {
         for args in [
-            ["--ssl-insecure", "ssl://example.com:10000/"],
-            ["ssl://example.com:10000/", "--ssl-insecure"],
+            ["--verify-tls=false", "ssl://example.com:10000/"],
+            ["ssl://example.com:10000/", "--verify-tls=false"],
         ] {
             let options = parse(&args).unwrap();
             assert_eq!(options.target.as_deref(), Some("ssl://example.com:10000/"));
-            assert!(options.ssl_insecure);
+            assert!(matches!(options.verify_tls, tls::Verify::Off));
         }
     }
 
@@ -620,23 +805,24 @@ mod tests {
     fn no_arguments_means_the_dialog_and_verified_certificates() {
         let options = parse(&[]).unwrap();
         assert_eq!(options.target, None);
-        assert!(!options.ssl_insecure);
+        assert!(matches!(options.verify_tls, tls::Verify::System));
     }
 
     #[test]
     fn a_target_alone_verifies_certificates() {
         let options = parse(&["wss://example.com:10000/"]).unwrap();
-        assert!(!options.ssl_insecure);
+        assert!(matches!(options.verify_tls, tls::Verify::System));
     }
 
     // a mistyped option must never be taken for a hostname to connect to:
     #[test]
     fn misspelled_options_are_rejected() {
-        assert!(parse(&["-ssl-insecure"]).is_err());
-        assert!(parse(&["--ssl_insecure"]).is_err());
-        assert!(parse(&["--ssl-insecure=yes"]).is_err());
+        assert!(parse(&["-verify-tls=false"]).is_err());
+        assert!(parse(&["--verify_tls=false"]).is_err());
+        assert!(parse(&["--verify-tls"]).is_err());
+        assert!(parse(&["--verify-tls=no/such/file.pem"]).is_err());
         assert!(parse(&["--insecure"]).is_err());
-        assert!(parse(&["tcp://example.com:10000/", "-ssl-insecure"]).is_err());
+        assert!(parse(&["tcp://example.com:10000/", "-verify-tls=false"]).is_err());
     }
 
     #[test]
@@ -665,10 +851,10 @@ mod tests {
     }
 
     #[test]
-    fn ssl_insecure_is_rejected_for_socket_targets() {
+    fn verify_tls_is_rejected_for_socket_targets() {
         let target = parse_target("socket:///tmp/xpra-test.sock").unwrap();
-        let error = match connect(&target, true, &ssh::Settings::default()) {
-            Ok(_) => panic!("socket target unexpectedly accepted --ssl-insecure"),
+        let error = match connect(&target, &tls::Verify::Off, &ssh::Settings::default()) {
+            Ok(_) => panic!("socket target unexpectedly accepted --verify-tls"),
             Err(error) => error,
         };
         assert_eq!(error.0, ExitCode::ArgumentMismatch);
@@ -681,7 +867,7 @@ mod tests {
     fn remote_xpra_is_rejected_for_targets_that_run_nothing_remotely() {
         let target = parse_target("tcp://example.com:10000/").unwrap();
         let settings = ssh::Settings { remote_xpra: Some("/opt/xpra/bin/xpra".into()), ..Default::default() };
-        let error = match connect(&target, false, &settings) {
+        let error = match connect(&target, &tls::Verify::System, &settings) {
             Ok(_) => panic!("tcp target unexpectedly accepted --remote-xpra"),
             Err(error) => error,
         };
@@ -711,12 +897,60 @@ mod tests {
     fn the_ssh_command_is_rejected_for_targets_that_run_no_ssh() {
         let target = parse_target("tcp://example.com:10000/").unwrap();
         let settings = ssh::Settings { command: Some(vec!["ssh".into()]), ..Default::default() };
-        let error = match connect(&target, false, &settings) {
+        let error = match connect(&target, &tls::Verify::System, &settings) {
             Ok(_) => panic!("tcp target unexpectedly accepted --ssh"),
             Err(error) => error,
         };
         assert_eq!(error.0, ExitCode::ArgumentMismatch);
         assert!(error.1.starts_with("--ssh only applies to ssh://"), "{}", error.1);
+    }
+
+    #[test]
+    fn the_timeout_is_a_number_of_seconds() {
+        assert_eq!(parse(&["ssh://node/2"]).unwrap().timeout, None);
+        assert_eq!(parse(&["--timeout=10", "ssh://node/2"]).unwrap().timeout, Some(Duration::from_secs(10)));
+        for bad in ["--timeout", "--timeout=", "--timeout=0", "--timeout=-1", "--timeout=10s"] {
+            assert!(parse(&[bad, "ssh://node/2"]).is_err(), "{bad}");
+        }
+    }
+
+    // a server that accepts the connection, and then never answers the websocket handshake
+    #[test]
+    fn connecting_ends_when_the_time_is_up() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = parse_target(&format!("ws://{}/", listener.local_addr().unwrap())).unwrap();
+        let start = Instant::now();
+        let Err((exit_code, message)) = connect_within(Some(Duration::from_secs(1)), target,
+                                                       tls::Verify::System, ssh::Settings::default()) else {
+            panic!("connected to a server that never answered");
+        };
+        assert_eq!(exit_code, ExitCode::ConnectionFailed);
+        assert!(message.ends_with("in 1 seconds"), "{message}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn reconnecting_is_off_unless_asked_for() {
+        assert!(!parse(&["ssh://node/2"]).unwrap().reconnect);
+        assert!(!parse(&["--reconnect=no", "ssh://node/2"]).unwrap().reconnect);
+        assert!(parse(&["--reconnect=yes", "ssh://node/2"]).unwrap().reconnect);
+        assert!(parse(&["--reconnect", "ssh://node/2"]).is_err());
+        assert!(parse(&["--reconnect=maybe", "ssh://node/2"]).is_err());
+    }
+
+    #[test]
+    fn reconnecting_is_tried_for_about_ten_minutes() {
+        let delays: Vec<u64> = (1..=MAX_ATTEMPTS).map(|attempt| retry_delay(attempt).as_secs()).collect();
+        assert_eq!(delays[..7], [1, 2, 4, 8, 16, 30, 30]);
+        assert_eq!(delays.iter().sum::<u64>(), 601);
+    }
+
+    #[test]
+    fn disconnect_takes_a_target() {
+        let options = parse(&["--disconnect=ssh://user@node/2"]).unwrap();
+        assert_eq!(options.disconnect, Some(parse_target("ssh://user@node/2").unwrap()));
+        assert!(parse(&["--disconnect="]).is_err());
+        assert!(parse(&["--disconnect"]).is_err());
     }
 
     // --help and --version act before parse_args runs, but must still parse as valid arguments:
@@ -741,7 +975,7 @@ mod tests {
         ));
         let listener = UnixListener::bind(&socket_path).unwrap();
         let target = parse_target(socket_path.to_str().unwrap()).unwrap();
-        let mut connection = connect(&target, false, &ssh::Settings::default()).unwrap();
+        let mut connection = connect(&target, &tls::Verify::System, &ssh::Settings::default()).unwrap();
         let (mut server, _) = listener.accept().unwrap();
 
         connection.write_all(b"client to server").unwrap();
@@ -766,7 +1000,7 @@ mod tests {
     #[test]
     fn socket_target_reports_platform_support_error() {
         let target = parse_target("socket:///tmp/xpra-test.sock").unwrap();
-        let (code, message) = match connect(&target, false, &ssh::Settings::default()) {
+        let (code, message) = match connect(&target, &tls::Verify::System, &ssh::Settings::default()) {
             Ok(_) => panic!("socket target unexpectedly connected on a non-Unix platform"),
             Err(error) => error,
         };

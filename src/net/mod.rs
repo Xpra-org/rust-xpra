@@ -1,5 +1,7 @@
 pub mod connection;
 pub mod io;
+#[cfg(windows)]
+pub mod job;
 pub mod packet;
 pub mod rand;
 pub mod serde;
