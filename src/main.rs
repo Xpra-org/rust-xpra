@@ -88,7 +88,11 @@ Options:
       --remote-xpra=PATH              the xpra to run on the remote host of an ssh://
                                       target, when it is not on the login shell's PATH
       --ssh=COMMAND                   the ssh to run for an ssh:// target, with its own
-                                      options, e.g. a ProxyCommand; quotes group words
+                                      options, e.g. a ProxyCommand. Each option is a word
+                                      of its own; one with spaces goes in quotes (below)
+
+Example, on MS Windows, of an ssh with several options and spaces in the paths:
+  --ssh=\"'C:\\Program Files\\X\\ssh.exe' -oBatchMode=yes '-oProxyCommand=\\\"C:\\Program Files\\X\\relay.exe\\\" %h %p'\"
 
 Environment:
   XPRA_PASSWORD     the session password, used to answer the server's authentication

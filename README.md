@@ -193,7 +193,12 @@ over HTTPS reaches a cluster through a WebSocket tunnel. The client still append
 port, the user, the host and the remote command) *after* its words, and since OpenSSH keeps the first value it is
 given for an option, a `-p`, `-l`, `-oPort=` or `-oUser=` in `COMMAND` overrides the target's port and user. `COMMAND` is split into words at whitespace, and single or
 double quotes group words; unlike the python client's `--ssh`, a backslash is an ordinary character, so a Windows
-path needs no escaping. It is also only meaningful for `ssh://`.
+path needs no escaping. It is also only meaningful for `ssh://`. Each option is a word of its own, so only the
+ones with spaces need quotes. On MS Windows, with spaces in the paths too:
+
+```shell
+xpra.exe --ssh="'C:\Program Files\X\ssh.exe' -oBatchMode=yes '-oProxyCommand=\"C:\Program Files\X\relay.exe\" %h %p'" ssh://HOST/10
+```
 
 Authentication must
 not require interactive input on stdin (stdin carries the xpra protocol, not a terminal), so use key-based auth
