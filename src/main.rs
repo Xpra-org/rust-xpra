@@ -7,7 +7,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process;
 use std::sync::Arc;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 use log::{debug, error, info, warn, LevelFilter};
@@ -20,10 +20,12 @@ use xpra::CLIENT_VERSION;
 use xpra::exit_codes::ExitCode;
 use xpra::net::connection::Connection;
 use xpra::net::packet::Packet;
+use xpra::net::ssh::SshPrompt;
 use xpra::net::uri::{host_only, parse_target, Scheme, Target};
 use xpra::net::{ssh, tls, websocket};
 
 mod client;
+use client::ask;
 use client::client::{client_packet, XpraClient};
 use client::connect_dialog::{ConnectAction, ConnectDetails, ConnectDialog};
 use client::link::Limits;
@@ -74,8 +76,8 @@ Targets:
   ssl://HOST:PORT/                    tcp with TLS
   ws://HOST[:PORT]/                   websocket over http (port 80 by default)
   wss://HOST[:PORT]/                  websocket over https (port 443 by default)
-  ssh://[USER@]HOST[:PORT]/[DISPLAY]  tunnel through the system 'ssh' (port 22 by default,
-                                      see --remote-xpra)
+  ssh://[USER@]HOST[:PORT]/[DISPLAY]  tunnel through ssh (port 22 by default, see
+                                      --remote-xpra and --ssh)
   socket:///ABSOLUTE/PATH             Unix-domain socket (Unix only)
   /ABSOLUTE/PATH                      shorthand for socket:///ABSOLUTE/PATH (Unix only)
 
@@ -121,6 +123,19 @@ Environment:
                     'off' to show one server pixel per screen pixel on a HiDPI display,
                     or a factor to scale windows by (follows the display by default)
   NO_COLOR          never colour the log output
+
+Environment, ssh:// only, and only in a build with the native ssh transport
+(--features ssh-native, which needs no 'ssh' binary and takes no --ssh):
+  XPRA_SSH_PASSWORD the ssh password or key passphrase, used without prompting
+  XPRA_SSH_KEY      the private key to authenticate with, instead of the ones
+                    under ~/.ssh
+  XPRA_SSH_KNOWN_HOSTS
+                    the known_hosts file to check the server against, instead
+                    of ~/.ssh/known_hosts
+  XPRA_SSH_ACCEPT_NEW_HOST
+                    'yes' to accept an unknown host key and record it, 'no' to
+                    refuse it, both without asking. A key that changed is always
+                    refused
 
 See rust-xpra(1), or https://github.com/Xpra-org/rust-xpra, for the full documentation.
 ";
@@ -233,7 +248,7 @@ fn run(log_sink: LogSink) -> ExitCode {
     // with a target on the command line we connect before doing anything else, so that a bad
     // address is reported (and exited on) without ever opening a window. With no argument, the
     // connection dialog collects one instead - see AppState below.
-    let since = Instant::now();
+    let mut since = Instant::now();
     let session = match &options.target {
         Some(target_str) => {
             let target = match parse_target(target_str) {
@@ -244,8 +259,12 @@ fn run(log_sink: LogSink) -> ExitCode {
                     return ExitCode::ArgumentMismatch;
                 }
             };
-            match connect_within(options.timeout, target, verify_tls.clone(), ssh_settings.clone()) {
-                Ok(connection) => Some((connection, target_str.clone())),
+            let prompt = ask::prompts(None);
+            match connect_within(options.timeout, target, verify_tls.clone(), ssh_settings.clone(), &prompt) {
+                Ok(connection) => {
+                    since += prompt.waited();
+                    Some((connection, target_str.clone()))
+                }
                 Err((exit_code, message)) => {
                     error!("{}", message);
                     return exit_code;
@@ -337,9 +356,10 @@ struct App {
     // `--remote-xpra` and `--ssh`, the same way: the dialog can pick `ssh`, and `connect` rejects
     // them on a target that is not one.
     ssh_settings: ssh::Settings,
-    // the connection attempt started from the dialog: what the user asked for, and the channel the
-    // worker thread hands the outcome back on (see start_connect / finish_connect).
-    pending: Option<ConnectDetails>,
+    // the connection attempt started from the dialog: what the user asked for, what the user is
+    // being asked, and the channel the worker thread hands the outcome back on (see start_connect /
+    // finish_connect).
+    pending: Option<(ConnectDetails, SshPrompt)>,
     connect_rx: Option<Receiver<Result<Connection, (ExitCode, String)>>>,
     // `--timeout`, and when the last connection attempt began
     timeout: Option<Duration>,
@@ -532,7 +552,9 @@ impl App {
         }
         let (tx, rx) = channel();
         self.connect_rx = Some(rx);
-        self.pending = Some(details);
+        // the password in the dialog is also the answer to what ssh asks for
+        let prompt = ask::prompts(details.password.clone());
+        self.pending = Some((details, prompt.clone()));
         let proxy = self.proxy.clone();
         let verify_tls = self.verify_tls.clone();
         let ssh_settings = self.ssh_settings.clone();
@@ -540,17 +562,20 @@ impl App {
         self.since = Instant::now() + delay;
         thread::Builder::new().name("connect".to_string()).spawn(move || {
             thread::sleep(delay);
-            let _ = tx.send(connect_within(timeout, target, verify_tls, ssh_settings));
+            let _ = tx.send(connect_within(timeout, target, verify_tls, ssh_settings, &prompt));
             let _ = proxy.send_event(client_packet(CONNECT_RESULT, ""));
         }).unwrap();
     }
 
     fn finish_connect(&mut self, event_loop: &ActiveEventLoop) {
-        let (Some(rx), Some(details)) = (self.connect_rx.take(), self.pending.take()) else {
+        let (Some(rx), Some((details, prompt))) = (self.connect_rx.take(), self.pending.take()) else {
             return;
         };
         match rx.try_recv() {
-            Ok(Ok(connection)) => self.start_session(event_loop, connection, details),
+            Ok(Ok(connection)) => {
+                self.since += prompt.waited();
+                self.start_session(event_loop, connection, details);
+            }
             Ok(Err((_exit_code, message))) if self.retry.is_some() => {
                 warn!("{message}");
                 let (attempt, session_name) = self.retry.take().unwrap_or_default();
@@ -685,25 +710,34 @@ fn tcp_connect(address: &str) -> Result<TcpStream, String> {
 // `connect`, but for no longer than `--timeout`. It gets a thread of its own, that is left behind
 // when the time is up: nothing can interrupt a name lookup, and this way there is one limit for
 // that, the tcp connection and the tls and websocket handshakes together. If it does get through
-// later, nobody is there to receive the connection, which closes it.
-fn connect_within(limit: Option<Duration>, target: Target, verify_tls: tls::Verify, ssh_settings: ssh::Settings)
-                  -> Result<Connection, (ExitCode, String)> {
+// later, nobody is there to receive the connection, which closes it. The time the user takes to
+// answer what ssh asks does not count.
+fn connect_within(limit: Option<Duration>, target: Target, verify_tls: tls::Verify, ssh_settings: ssh::Settings,
+                  prompt: &SshPrompt) -> Result<Connection, (ExitCode, String)> {
     let Some(limit) = limit else {
-        return connect(&target, &verify_tls, &ssh_settings);
+        return connect(&target, &verify_tls, &ssh_settings, prompt);
     };
     let address = target.address.clone();
+    let start = Instant::now();
     let (tx, rx) = channel();
+    let ssh_prompt = prompt.clone();
     thread::spawn(move || {
-        let _ = tx.send(connect(&target, &verify_tls, &ssh_settings));
+        let _ = tx.send(connect(&target, &verify_tls, &ssh_settings, &ssh_prompt));
     });
-    rx.recv_timeout(limit).unwrap_or_else(|_| {
-        Err((ExitCode::ConnectionFailed, format!("failed to connect to {address:?} in {} seconds", limit.as_secs())))
-    })
+    while let Some(left) = (limit + prompt.waited()).checked_sub(start.elapsed()) {
+        // not less than a moment, or a question that is asked at the last one has this spinning
+        match rx.recv_timeout(left.max(Duration::from_millis(50))) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    Err((ExitCode::ConnectionFailed, format!("failed to connect to {address:?} in {} seconds", limit.as_secs())))
 }
 
 // Failures here mean we never had a session at all, so they map to the "failed to connect"
 // family of exit codes rather than `ConnectionLost`.
-fn connect(target: &Target, verify_tls: &tls::Verify, ssh_settings: &ssh::Settings)
+fn connect(target: &Target, verify_tls: &tls::Verify, ssh_settings: &ssh::Settings, prompt: &SshPrompt)
            -> Result<Connection, (ExitCode, String)> {
     // there is nothing to skip verifying on a connection that has no certificate: say so rather
     // than let the option pass unnoticed. The dialog reports this the same way it reports a bad
@@ -747,7 +781,7 @@ fn connect(target: &Target, verify_tls: &tls::Verify, ssh_settings: &ssh::Settin
         }
         Scheme::Ssh => {
             let ssh_stream = ssh::connect(&target.address, target.username.as_deref(), &target.path,
-                                          ssh_settings)
+                                          ssh_settings, prompt)
                 .map_err(|e| (ExitCode::SshFailure, format!("ssh connection failed: {}", e)))?;
             Ok(Connection::Ssh(ssh_stream))
         }
@@ -853,7 +887,7 @@ mod tests {
     #[test]
     fn verify_tls_is_rejected_for_socket_targets() {
         let target = parse_target("socket:///tmp/xpra-test.sock").unwrap();
-        let error = match connect(&target, &tls::Verify::Off, &ssh::Settings::default()) {
+        let error = match connect(&target, &tls::Verify::Off, &ssh::Settings::default(), &SshPrompt::none()) {
             Ok(_) => panic!("socket target unexpectedly accepted --verify-tls"),
             Err(error) => error,
         };
@@ -867,7 +901,7 @@ mod tests {
     fn remote_xpra_is_rejected_for_targets_that_run_nothing_remotely() {
         let target = parse_target("tcp://example.com:10000/").unwrap();
         let settings = ssh::Settings { remote_xpra: Some("/opt/xpra/bin/xpra".into()), ..Default::default() };
-        let error = match connect(&target, &tls::Verify::System, &settings) {
+        let error = match connect(&target, &tls::Verify::System, &settings, &SshPrompt::none()) {
             Ok(_) => panic!("tcp target unexpectedly accepted --remote-xpra"),
             Err(error) => error,
         };
@@ -876,6 +910,7 @@ mod tests {
     }
 
     // what SEE passes over its web tunnel, as the client receives it
+    #[cfg(not(feature = "ssh-native"))]
     #[test]
     fn the_ssh_command_is_taken_from_the_command_line_and_split() {
         let options = parse(&["--ssh=ssh '-oProxyCommand=see.exe connect %h %p --url wss://t/tunnel'",
@@ -893,11 +928,19 @@ mod tests {
         assert!(parse(&["--ssh_command=ssh"]).is_err());
     }
 
+    // it would otherwise be ignored, along with the ProxyCommand that is the way to the server
+    #[cfg(feature = "ssh-native")]
+    #[test]
+    fn the_ssh_command_is_rejected_by_a_build_that_runs_none() {
+        let error = parse(&["--ssh=ssh -v", "ssh://node/2"]).err().unwrap();
+        assert!(error.starts_with("--ssh: this build"), "{error}");
+    }
+
     #[test]
     fn the_ssh_command_is_rejected_for_targets_that_run_no_ssh() {
         let target = parse_target("tcp://example.com:10000/").unwrap();
         let settings = ssh::Settings { command: Some(vec!["ssh".into()]), ..Default::default() };
-        let error = match connect(&target, &tls::Verify::System, &settings) {
+        let error = match connect(&target, &tls::Verify::System, &settings, &SshPrompt::none()) {
             Ok(_) => panic!("tcp target unexpectedly accepted --ssh"),
             Err(error) => error,
         };
@@ -921,7 +964,8 @@ mod tests {
         let target = parse_target(&format!("ws://{}/", listener.local_addr().unwrap())).unwrap();
         let start = Instant::now();
         let Err((exit_code, message)) = connect_within(Some(Duration::from_secs(1)), target,
-                                                       tls::Verify::System, ssh::Settings::default()) else {
+                                                       tls::Verify::System, ssh::Settings::default(),
+                                                       &SshPrompt::none()) else {
             panic!("connected to a server that never answered");
         };
         assert_eq!(exit_code, ExitCode::ConnectionFailed);
@@ -975,7 +1019,7 @@ mod tests {
         ));
         let listener = UnixListener::bind(&socket_path).unwrap();
         let target = parse_target(socket_path.to_str().unwrap()).unwrap();
-        let mut connection = connect(&target, &tls::Verify::System, &ssh::Settings::default()).unwrap();
+        let mut connection = connect(&target, &tls::Verify::System, &ssh::Settings::default(), &SshPrompt::none()).unwrap();
         let (mut server, _) = listener.accept().unwrap();
 
         connection.write_all(b"client to server").unwrap();
@@ -1000,7 +1044,7 @@ mod tests {
     #[test]
     fn socket_target_reports_platform_support_error() {
         let target = parse_target("socket:///tmp/xpra-test.sock").unwrap();
-        let (code, message) = match connect(&target, &tls::Verify::System, &ssh::Settings::default()) {
+        let (code, message) = match connect(&target, &tls::Verify::System, &ssh::Settings::default(), &SshPrompt::none()) {
             Ok(_) => panic!("socket target unexpectedly connected on a non-Unix platform"),
             Err(error) => error,
         };

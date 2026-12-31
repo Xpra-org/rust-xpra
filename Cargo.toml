@@ -37,11 +37,25 @@ libwebp-sys = "0.14"
 # no-op and copypasta uses the OS clipboard directly. See src/client/clipboard.rs.
 copypasta = { version = "0.10", default-features = false, features = ["x11"] }
 
+# `ssh://` without a system `ssh` binary: an in-process SSH client, for hosts where the OpenSSH
+# client is not installed or is blocked by policy. Optional, and off by default - a build either
+# shells out (src/net/ssh/exec.rs) or links this (src/net/ssh/native.rs), never both. russh pulls in
+# an async runtime, which is why this is not the default: see the `ssh-native` feature below.
+# The features are those that make up the algorithms russh offers by default, with `ring` for the
+# cryptography, and `hash-sha1` to read the hashed names in a `known_hosts`.
+russh = { version = "0.67", optional = true, default-features = false, features = [
+    "ring", "key-rsa", "key-ecdsa", "key-encryption", "kex-dh", "kex-mlkem", "cipher-aes-ctr", "cipher-aes-gcm", "hash-sha1",
+] }
+tokio = { version = "1", optional = true, default-features = false, features = ["rt", "net", "sync", "io-util", "macros"] }
+
 [target.'cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
 turbojpeg = { version = "1.3.2", default-features = false, features = ["require-simd"] }
 
 [features]
 default = []
+# Build the `ssh://` transport on russh instead of shelling out to `ssh`:
+# `cargo build --release --features ssh-native`. See src/net/ssh/mod.rs.
+ssh-native = ["russh", "tokio"]
 # Link against the system libwebp shared library (found via pkg-config) instead of building and
 # statically linking the vendored copy: `cargo build --release --features webp-dylib`.
 # Distro packages generally must not vendor a copy of a library that the distro already ships and

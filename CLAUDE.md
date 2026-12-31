@@ -9,7 +9,8 @@ For version updates, follow the complete checklist in [AGENTS.md](AGENTS.md).
 Proof-of-concept [Xpra](https://xpra.org/) client written in Rust, for MS Windows and Linux (X11 and Wayland).
 Not usable yet: `tcp`/`ssl`/`ws`/`wss` connections (`ssl`/`wss` verify certificates against the system trust
 store, or with `--verify-tls` against a given certificate, or not at all — see
-`README.md`), plus `ssh` (via a subprocess); no server/audio/clipboard support. Password
+`README.md`), plus `ssh` (via a subprocess by default, or in-process with `--features ssh-native`);
+no server/audio/clipboard support. Password
 authentication *is* supported (the `hmac+sha256` challenge digest only — see the `challenge` flow below and
 `README.md`). See `README.md` for known Linux/Wayland limitations (window positioning, override-redirect, NumLock
 — all downstream of Wayland not letting clients query/set absolute desktop position or create truly unmanaged
@@ -124,39 +125,102 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     (see the client's `process_challenge`). Unlike `sha1` this *is* a security boundary, so it is verified against
     the FIPS-180 and RFC 4231 test vectors (`cargo test`). Hand-rolled rather than pulling in a crypto crate,
     matching the rest of `net/`; `hmac_sha256_hex` returns the lowercase-hex ASCII form xpra puts on the wire.
-  - `net/ssh.rs`: `ssh://`, implemented by shelling out to the system `ssh` binary (or `--ssh`'s, below;
-    `std::process::Command`) and
-    treating its stdin/stdout pipes as the byte stream — no SSH library dependency, mirroring the `tcp`/`ws`
-    hand-rolled-over-a-library preference here (a full client like `russh` costs ~2MB and needs `tokio`; see the
-    dependency-cost notes in git history). The remote command is `sh -c 'if command -v "xpra" ...; then xpra
+  - `net/ssh/`: `ssh://`, in **two mutually exclusive implementations** picked at build time. Both expose the same
+    functions and the same `SshStream` type, so `net/connection.rs`, `main.rs` and the client do not know which is in
+    use: anything one of them gains (`kill`, `finish`, `exit_status`, `is_remote_failure`, `can_ask`,
+    `split_command`) the other needs too, and `cargo test` has to pass with and without `--features ssh-native`.
+    `mod.rs` holds what they share. The remote command is `sh -c 'if command -v "xpra" ...; then xpra
     _proxy [DISPLAY]; else ...; fi'`, matching what xpra's own client runs over ssh (see
     `xpra/net/ssh/exec_client.py:get_ssh_command` upstream) — `xpra _proxy` bridges stdin/stdout on the remote end
-    to the target display's existing unix-domain socket. Two command-line options shape this, carried together
-    as `ssh::Settings` (both only mean something for `ssh://`, and `main::connect` rejects either on any other
-    target, the dialog's included):
-    - `--remote-xpra=PATH` replaces the bare `xpra` name in that script (shell-quoted, still behind the
-      `command -v` guard) for a remote install that is not on the login shell's `PATH`.
-    - `--ssh=COMMAND` replaces the `ssh` program itself, options included (a `ProxyCommand`, typically).
-      `split_command` splits it into words — whitespace separates, `'`/`"` group, and a backslash is an
-      *ordinary* character, unlike the python client's `shlex`, so Windows paths arrive intact. Our own
-      arguments (`-x -T`, `-p`, `-l`, host, remote command) go **after** its words; since OpenSSH keeps the
-      first value it sees for an option, a `-p`/`-l`/`-oPort=`/`-oUser=` in `--ssh` overrides the target's —
-      documented, keep the order. `is_plink` (file name `plink`/`plink.exe`, any case or separator) swaps `-p`
-      for PuTTY's `-P`; plink takes the other flags as they are.
-    `SshStream` wraps `ChildStdin`/`ChildStdout` each in
-    their own `Arc<Mutex<_>>` purely so `try_clone()` can hand the reader thread its own handle; unlike
-    `SharedTlsStream` these two mutexes are never actually contended, since stdin and stdout are independent pipes
-    (only the UI thread ever locks `stdin`, only the reader thread ever locks `stdout`). The spawned `Child` is
-    kept, for its exit status (`exit_status`, what the reader reports instead of a bare end of file) and so that
-    `finish`/`kill` can end it: closing `stdin` is the polite way, and a kill follows if that is not enough.
-    On Windows it is also put in a job object (`net/job.rs`) with `KILL_ON_JOB_CLOSE`, one per ssh, so that it
-    and the `ProxyCommand` it starts die with the client even when that is killed. `is_remote_failure` is what
-    `--reconnect` stops at: a status that comes from the remote command. 255 (1 for plink) is ssh's own, and
-    so is the -1 that the ssh of Windows ends with when it loses a connection it had.
-    Authentication must not require
-    interactive stdin (it carries the xpra protocol); host-key/password prompts still work since OpenSSH reads
-    those from the controlling terminal, not stdin — ssh's stderr is inherited so such prompts/errors are visible.
-    On Windows without a visible console (`can_ask`) nobody would see one, so `-oBatchMode=yes` is added.
+    to the target display's existing unix-domain socket. `ssh::Settings` has the two command-line options that only
+    mean something for `ssh://` (`main::connect` rejects either on any other target, the dialog's included):
+    `--ssh`, below, and `--remote-xpra=PATH`, which replaces the bare `xpra` name in that script (shell-quoted, still
+    behind the `command -v` guard) for a remote install that is not on the login shell's `PATH`. `SshPrompt` is the
+    two callbacks through which prompting enters, since `net/` is the library half and cannot reach the dialogs and
+    pinentry in `client/` (`client/ask.rs` builds it); it also adds up how long the user took to answer (`waited`),
+    which `connect_within` and the hello timer leave out of `--timeout`.
+    - `ssh/exec.rs` (**the default**): shells out to the system `ssh` binary (or `--ssh`'s, below;
+      `std::process::Command`) and treats its stdin/stdout pipes as the byte stream — no SSH library in the default
+      build, mirroring the `tcp`/`ws` hand-rolled-over-a-library preference here. It ignores `SshPrompt`: `ssh` does
+      its own asking.
+      - `--ssh=COMMAND` replaces the `ssh` program itself, options included (a `ProxyCommand`, typically).
+        `split_command` splits it into words — whitespace separates, `'`/`"` group, and a backslash is an
+        *ordinary* character, unlike the python client's `shlex`, so Windows paths arrive intact. Our own
+        arguments (`-x -T`, `-p`, `-l`, host, remote command) go **after** its words; since OpenSSH keeps the
+        first value it sees for an option, a `-p`/`-l`/`-oPort=`/`-oUser=` in `--ssh` overrides the target's —
+        documented, keep the order. `is_plink` (file name `plink`/`plink.exe`, any case or separator) swaps `-p`
+        for PuTTY's `-P`; plink takes the other flags as they are.
+      `SshStream` wraps `ChildStdin`/`ChildStdout` each in
+      their own `Arc<Mutex<_>>` purely so `try_clone()` can hand the reader thread its own handle; unlike
+      `SharedTlsStream` these two mutexes are never actually contended, since stdin and stdout are independent pipes
+      (only the UI thread ever locks `stdin`, only the reader thread ever locks `stdout`). The spawned `Child` is
+      kept, for its exit status (`exit_status`, what the reader reports instead of a bare end of file) and so that
+      `finish`/`kill` can end it: closing `stdin` is the polite way, and a kill follows if that is not enough.
+      On Windows it is also put in a job object (`net/job.rs`) with `KILL_ON_JOB_CLOSE`, one per ssh, so that it
+      and the `ProxyCommand` it starts die with the client even when that is killed. `is_remote_failure` is what
+      `--reconnect` stops at: a status that comes from the remote command. 255 (1 for plink) is ssh's own, and
+      so is the -1 that the ssh of Windows ends with when it loses a connection it had.
+      Authentication must not require
+      interactive stdin (it carries the xpra protocol); host-key/password prompts still work since OpenSSH reads
+      those from the controlling terminal, not stdin — ssh's stderr is inherited so such prompts/errors are visible.
+      On Windows without a visible console (`can_ask`) nobody would see one, so `-oBatchMode=yes` is added.
+    - `ssh/native.rs` + `ssh/auth.rs` + `ssh/host.rs` (`--features ssh-native`): speaks SSH itself through
+      `russh`, for the hosts where there is no usable `ssh` binary — a corporate workstation where the OpenSSH
+      client is absent or blocked by policy. It is **not** a superset of the above: no `ssh_config`, no
+      `ProxyJump`/`ProxyCommand`, no host certificates, no FIDO/PKCS#11 keys, no GSSAPI/Kerberos, and `--ssh` is an
+      error rather than ignored (`split_command`). Off by default, and the
+      default build's dependency graph is unchanged (an optional dependency nothing enables does not appear in
+      `cargo tree`, so `docs/dependency-graph.html` stays byte-identical — that is the check that the feature is
+      really off). The traps:
+      - **The settings are those of two sibling projects that use russh in production**: `ring`, not
+        the default `aws-lc-rs`; `nodelay`, off by default in russh; a keepalive every 30 seconds, 3 of them. Since
+        0.67 every algorithm is a cargo feature: leaving one out of the list in `Cargo.toml` silently stops offering
+        it, and without `hash-sha1` the hashed names in a `known_hosts` never match. Stay on a version with no
+        advisories (<https://osv.dev/list?q=russh&ecosystem=crates.io>): 0.65.0 and older have some.
+      - **The bridge is blocking-over-async.** russh is async and `Connection` is not, so the session runs on a
+        dedicated thread with a `new_current_thread` runtime and `SshStream` is a pair of channels into it: an
+        unbounded queue of `Request`s outbound, each write with an ack, and a `std::sync::mpsc` of chunks inbound.
+        `connect()` blocks until the handshake, authentication and `exec` have all succeeded, so a failure is still a
+        failure to *connect* (`ExitCode::SshFailure`, with no window ever opened), and `can_ask` is always false:
+        there is nothing left to ask by the time the client sends its hello.
+      - **An acknowledged write is not on the wire yet**: `data_bytes().await` returns once russh's session task has
+        been *handed* the bytes. It is `finish` that delivers the goodbye packet: it closes the remote command's
+        input and waits, 2 seconds at most, for that to end. `tests/ssh.rs` checks it with a megabyte.
+      - **The end of a session is made to look like that of a process**: `exit_status` is the remote command's, or
+        `LOST` (255, OpenSSH's own) when there was none. The status usually comes *after* `ChannelMsg::Eof`, so only
+        `Close` ends the session. `kill` drops the whole runtime, and with it the socket and russh's own task;
+        dropping the last `SshStream` does the same, which is what ends a session that `--timeout` left behind.
+      - **stderr has to be logged explicitly.** The exec path inherits ssh's stderr; here the remote command's
+        stderr arrives as `ChannelMsg::ExtendedData`, and that is where `no xpra command found` shows up, so
+        `step` logs it at warn. Without it a missing remote xpra looks like a session that simply hangs.
+      - `exec` is sent with `want_reply` and `open()` waits for the `ChannelMsg::Success`/`Failure` before
+        reporting the session up, which is what turns "the remote host cannot run that command" into a
+        connect-time error. That reply always precedes the program's own output, so nothing is lost by waiting.
+      - **An empty `ChannelMsg::Data` must never reach the inbox**: `Inbox::read` returns `Ok(0)` for an empty
+        chunk, which the reader thread reads as the connection being lost.
+      - `auth.rs` starts with `authenticate_none`, which is not an authentication attempt but the question "which
+        methods do you take?" — the failure it draws lists them, and everything after skips what the server will
+        not accept. Every method is tried **once**, so a wrong password fails the connection instead of
+        looping on the same answer; keyboard-interactive can have several questions, for a one-time code. RSA is
+        signed with SHA-512: an agent signs with SHA-1 unless told otherwise, and modern servers refuse that.
+      - russh declares the `Signer` trait for agent-backed public-key authentication but **implements it for
+        nothing**, despite a doc comment saying otherwise, so `auth.rs` implements it over `AgentClient`. The
+        stream type is erased with `dynamic()` so that the Unix socket and the Windows named pipe
+        (`\\.\pipe\openssh-ssh-agent`, or `SSH_AUTH_SOCK` when it names one) are one type.
+      - `auth::home()` prefers **`USERPROFILE` over `HOME` on Windows**: a Git Bash / MSYS shell exports a `HOME`
+        holding a POSIX path (`/c/Users/name`) that the process cannot open, which silently made every host
+        unknown and every key invisible.
+      - `host.rs` mirrors OpenSSH's `known_hosts` policy, and a **changed** key is refused outright, never
+        prompted for. Unlike OpenSSH it does not ask the server for the type of key it has on record, so a host known
+        by another type is an unknown one, as in the sibling projects. `learn_known_hosts_path` leads with a newline, so the first entry it ever writes lands on
+        line 2 — which is the line number the error message quotes.
+      - `client/ask.rs` has an answer given up front win over asking (`XPRA_SSH_ACCEPT_NEW_HOST`,
+        `XPRA_SSH_PASSWORD`), or an unattended client would wait for good. On Windows the host key question falls back
+        to a `MessageBoxW`, which works before there is a winit event loop. pinentry says `ERR` both for "No" and for
+        having no terminal to ask on: `pinentry::confirmed` tells them apart by the code.
+      - `tests/ssh.rs` is an `#[ignore]`d integration test that starts a real `sshd` on a free port and connects
+        through it, which the CI job `ssh-native` runs: `cargo test --features ssh-native -- --include-ignored`.
+        Everything reachable without a server is unit-tested next to the code.
   - `net/io.rs`: packet framing over a `Connection` — 8-byte header (`'P'` magic, flags byte where bit 2 must be
     `FLAGS_YAML`, compression byte, chunk byte, 4-byte big-endian payload length) followed by the payload, written
     as a single `Connection::write_all` call. Over ssh the first packet is read with `read_first_packet`, which

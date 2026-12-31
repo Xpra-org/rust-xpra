@@ -1,6 +1,6 @@
 pub mod connection;
 pub mod io;
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "ssh-native")))]
 pub mod job;
 pub mod packet;
 pub mod rand;

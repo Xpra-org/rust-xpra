@@ -1,23 +1,12 @@
-// `ssh://` transport: shells out to the system `ssh` binary and treats its
-// stdin/stdout pipes as the byte stream, instead of opening a TCP socket
-// directly - the same approach xpra's own client uses (see
-// `xpra/net/ssh/exec_client.py`), and the reason no SSH library dependency is
-// pulled in here (a full SSH client implementation, e.g. `russh`, costs ~2MB
-// and an async runtime - see README.md).
+// src/net/ssh/exec.rs
+// The default `ssh://` transport: shells out to the system `ssh` binary and
+// treats its stdin/stdout pipes as the byte stream, instead of opening a TCP
+// socket directly - the same approach xpra's own client uses (see
+// `xpra/net/ssh/exec_client.py`), and the reason no SSH library is linked into
+// the default build. `--features ssh-native` replaces this file with
+// `native.rs`, which speaks SSH itself; see `mod.rs` for what that costs.
 //
-// The remote command run over that ssh session is `xpra _proxy [display]`,
-// which is xpra's own subcommand for bridging stdin/stdout to an existing
-// display's unix-domain socket. It's wrapped in a `command -v` guard (mirrors
-// `get_ssh_command()` in the file above) so a missing remote `xpra` produces
-// a clean error instead of a raw shell "command not found".
-//
-// `remote_xpra` is the path to run instead of the bare name, for the servers
-// that are not on the remote login shell's PATH: a relocatable install under a
-// shared prefix, which is how xpra is deployed on a cluster whose nodes have no
-// xpra package and where no one has root. The python client calls the same
-// option `--remote-xpra`.
-//
-// `command` is the ssh to run, with its own options, from `--ssh`: a ProxyCommand
+// `Settings::command` is the ssh to run, with its own options, from `--ssh`: a ProxyCommand
 // for a host that is only reachable through a relay, another ssh binary, `plink`
 // (PuTTY's, which spells the port option `-P` - see `is_plink`).
 // The python client calls the same option `--ssh`. The connection's own arguments
@@ -32,6 +21,7 @@
 // terminal (`/dev/tty`), not stdin, when one is available; ssh's stderr is
 // inherited so any such prompts/errors are visible if the client was launched
 // from a terminal. Without one, on Windows, ssh is told not to ask (`can_ask`).
+// That is also why `connect` ignores its `SshPrompt`: ssh does its own asking.
 use std::io::{self, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -39,26 +29,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
-use super::job::Job;
+use crate::net::job::Job;
+use super::{remote_command, Settings, SshPrompt};
 
-// How to run the ssh side of an `ssh://` connection: both options only mean
-// something there, so they travel together.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Settings {
-    // `--ssh`, already split into words: the program and its own options. `None` runs `ssh`.
-    pub command: Option<Vec<String>>,
-    // `--remote-xpra`: the xpra to run on the remote host instead of the one on its PATH.
-    pub remote_xpra: Option<String>,
-}
-
-impl Settings {
-    pub fn is_set(&self) -> bool {
-        self.command.is_some() || self.remote_xpra.is_some()
-    }
-}
-
-pub fn connect(address: &str, username: Option<&str>, display: &str, settings: &Settings)
-               -> Result<SshStream, String> {
+pub fn connect(address: &str, username: Option<&str>, display: &str, settings: &Settings,
+               _prompt: &SshPrompt) -> Result<SshStream, String> {
     let (host, port) = address.rsplit_once(':').ok_or_else(|| format!("missing port in {:?}", address))?;
 
     let default = ["ssh".to_string()];
@@ -114,26 +89,6 @@ pub fn can_ask() -> bool {
     return std::fs::File::open("/dev/tty").is_ok();
 }
 
-// The script is one `sh -c` argument, so every quote inside it is escaped again on the
-// way out: build it separately from the wrapping, which is also the readable half to
-// assert on.
-fn remote_command(display: &str, remote_xpra: Option<&str>) -> String {
-    format!("sh -c {}", shell_quote(&proxy_script(display, remote_xpra)))
-}
-
-fn proxy_script(display: &str, remote_xpra: Option<&str>) -> String {
-    // `command -v` answers for an absolute path too (it prints it back when it is
-    // executable), so the guard is the same one whether we were given a path or
-    // fall back to the name on PATH.
-    let xpra = shell_quote(remote_xpra.unwrap_or("xpra"));
-    let proxy_cmd = if display.is_empty() { format!("{xpra} _proxy") } else { format!("{xpra} _proxy {}", shell_quote(display)) };
-    format!("if command -v {xpra} > /dev/null 2>&1; then {proxy_cmd}; else echo \"no xpra command found:\" {xpra} 1>&2; exit 1; fi")
-}
-
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 // PuTTY's `plink` takes OpenSSH's `-x -T -l` as they are, but `-p` is not its port
 // option. Matched on the file name, with either separator and in any case, so
 // `C:\Program Files\PuTTY\PLINK.EXE` counts - as the python client does.
@@ -186,37 +141,6 @@ pub fn split_command(s: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_proxy_runs_the_name_on_path_by_default() {
-        let script = proxy_script("10", None);
-        assert!(script.contains("command -v 'xpra'"), "{script}");
-        assert!(script.contains("'xpra' _proxy '10'"), "{script}");
-    }
-
-    #[test]
-    fn a_remote_path_replaces_the_name_in_both_the_guard_and_the_proxy() {
-        let script = proxy_script("10", Some("/red/ssd/appl/xpra/bin/xpra"));
-        assert!(script.contains("command -v '/red/ssd/appl/xpra/bin/xpra'"), "{script}");
-        assert!(script.contains("'/red/ssd/appl/xpra/bin/xpra' _proxy '10'"), "{script}");
-        // the bare name must be gone, or PATH would decide after all
-        assert!(!script.contains("'xpra'"), "{script}");
-    }
-
-    #[test]
-    fn an_empty_display_lets_the_proxy_pick_the_session() {
-        assert!(proxy_script("", None).contains("'xpra' _proxy;"));
-    }
-
-    // the script is one `sh -c` argument, and the path one word inside it: a path is only
-    // ever spelled by shell_quote, so a quote in one cannot start a second command.
-    #[test]
-    fn a_path_cannot_break_out_of_its_quotes() {
-        let path = "/opt/x'; rm -rf ~; '";
-        let script = proxy_script("10", Some(path));
-        assert_eq!(script.matches(&shell_quote(path)).count(), 3, "{script}");
-        assert_eq!(remote_command("10", Some(path)), format!("sh -c {}", shell_quote(&script)));
-    }
 
     fn split(s: &str) -> Vec<String> {
         split_command(s).unwrap()
@@ -275,7 +199,7 @@ mod tests {
     fn stand_in(script: &str) -> SshStream {
         let command = if cfg!(windows) { split(&format!("cmd /c {script} & rem")) } else { split(&format!("sh -c '{script}'")) };
         let command = Some(command);
-        connect("node:22", None, "3", &Settings { command, remote_xpra: None }).unwrap()
+        connect("node:22", None, "3", &Settings { command, remote_xpra: None }, &SshPrompt::none()).unwrap()
     }
 
     #[test]
@@ -300,7 +224,7 @@ mod tests {
 
     #[test]
     fn killing_ssh_ends_a_blocked_read() {
-        let stream = stand_in(if cfg!(windows) { "ping -n 30 127.0.0.1 > nul" } else { "sleep 30" });
+        let stream = stand_in(if cfg!(windows) { "ping -n 30 127.0.0.1 > nul" } else { "exec sleep 30" });
         assert!(stream.wait(Duration::from_millis(200)).is_none());
         let mut reader = stream.try_clone().unwrap();
         let read = thread::spawn(move || reader.read(&mut [0u8; 8]).unwrap_or(0));
@@ -321,13 +245,6 @@ mod tests {
         stream.read_to_string(&mut out).unwrap();
         assert!(out.contains("goodbye"), "{out:?}");
         assert!(stream.exit_status().unwrap().success());
-    }
-
-    #[test]
-    fn settings_are_set_by_either_option() {
-        assert!(!Settings::default().is_set());
-        assert!(Settings { command: Some(vec!["ssh".into()]), remote_xpra: None }.is_set());
-        assert!(Settings { command: None, remote_xpra: Some("/x".into()) }.is_set());
     }
 }
 
