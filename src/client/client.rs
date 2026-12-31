@@ -38,7 +38,7 @@ use xpra::net::connection::Connection;
 use xpra::net::io::{write_packet, read_first_packet, read_packet};
 use xpra::net::serde::parse_packet;
 use xpra::net::packet::{
-    Packet, yaml_bytes, yaml_hash, yaml_hash_bool, yaml_hash_str, yaml_hash_strings, yaml_i32,
+    Packet, yaml_bytes, yaml_hash, yaml_hash_bool, yaml_hash_str, yaml_hash_strings, yaml_i32, yaml_u32,
     yaml_str,
 };
 use xpra::net::rand::secure_hex;
@@ -366,6 +366,11 @@ fn display_scale(event_loop: &ActiveEventLoop) -> f64 {
     scaling::session_scale(setting.as_deref(), monitor.map(|m| m.scale_factor()))
 }
 
+// The resolution the server says its applications already draw for, if it is one that does that.
+fn drawn_dpi(hello: &Yaml) -> Option<u32> {
+    Some(yaml_u32(yaml_hash(yaml_hash(hello, "display")?, "screen-dpi")?)).filter(|dpi| *dpi >= 96)
+}
+
 // The monitor-relative form of an absolute point, as xpra's `MonitorLayout.relative_position`
 // computes it (xpra util/screen.py): the index of the monitor the point falls in, and the point
 // rebased against that monitor's top-left corner. `None` when no monitor contains it - which
@@ -487,6 +492,10 @@ pub struct XpraClient {
     // physical pixels per server pixel, for the whole session (client/scaling.rs). Measured with
     // the monitors, and 1 until then.
     pub scale: f64,
+    // what `scale` was before the server had its say (see `process_hello`), and the top left corner
+    // of the monitors in physical pixels: what the hello offers a server that can use them.
+    pub screen_scale: f64,
+    pub unscaled_origin: (i32, i32),
     // keysym -> the X11 modifier it is bound to on the server ("Super_L" -> "mod4"), read out of
     // the server's hello - see `parse_modifier_keysyms`. Empty until then, and empty for a server
     // that sends neither map, which is what the fallbacks in `get_modifier_state` are for.
@@ -797,6 +806,8 @@ impl XpraClient {
             desktop_size: None,
             keyboard_layout: keymap::local_layout(),
             scale: 1.0,
+            screen_scale: 1.0,
+            unscaled_origin: (0, 0),
             modifier_names: HashMap::new(),
             pointer_grabbed: None,
             auth_dialog: None,
@@ -993,6 +1004,11 @@ impl XpraClient {
         if let Some((w, h)) = self.desktop_size {
             display_caps["desktop_size"] = json!([w, h]);
         }
+        // how much we enlarge the windows, for a server that would rather have its applications
+        // draw them larger, which is sharper. Its hello says so (`process_hello`); xpra's own
+        // server ignores both.
+        display_caps["screen-dpi"] = json!(scaling::dpi(self.screen_scale));
+        display_caps["unscaled-origin"] = json!([self.unscaled_origin.0, self.unscaled_origin.1]);
         // ... and its breakdown into individual monitors. An X11 server whose dummy driver has
         // RandR 1.6 goes one better than resizing: it reproduces this layout as real virtual
         // monitors (`mirror_client_monitor_layout` -> `set_crtc_config`, xpra
@@ -2090,12 +2106,23 @@ impl XpraClient {
         self.quit(event_loop, ExitCode::AuthenticationFailed);
     }
 
+    fn measure_display(&mut self, event_loop: &ActiveEventLoop, scale: f64) {
+        self.scale = scale;
+        self.monitors = local_monitors(event_loop, scale);
+        self.desktop_size = total_display_size(&self.monitors);
+    }
+
     fn process_hello(&mut self, event_loop: &ActiveEventLoop, hello: &Yaml) {
         self.process_mmap_caps(event_loop, hello);
         // How this server's keymap names its modifiers, so that the ones we report are the names
         // it can turn back into keys - see `get_modifier_state`.
         self.modifier_names = parse_modifier_keysyms(hello);
         debug!("server modifier map: {:?}", self.modifier_names);
+        // before there is any window: the server's applications already draw this much larger
+        if let Some(dpi) = drawn_dpi(hello) {
+            self.measure_display(event_loop, scaling::remaining(self.screen_scale, dpi));
+            info!("the server draws at {dpi} dpi, scaling windows by {}", self.scale);
+        }
         match &hello {
             Yaml::Hash(hash) => {
                 let version_key: Yaml = Yaml::String(VERSION_KEY_STR.to_string());
@@ -3000,8 +3027,8 @@ impl XpraClient {
                 return;
             }
         };
-        // the server drew it for its own pixels: scale it with the windows it points at
-        let scale = cursor::pointer_size().map_or(self.scale, |size| cursor::image_scale(w, h, self.scale, size));
+        // the server drew it for a 100% display, whatever its applications draw for
+        let scale = cursor::pointer_size().map_or(self.screen_scale, |size| cursor::image_scale(w, h, self.screen_scale, size));
         let (w, h, rgba, xhot, yhot) = if scale != 1.0 {
             let (sw, sh, scaled) = scaling::scale_rgba(w, h, &rgba, scale);
             (sw, sh, scaled, (xhot as f64 * scale) as u32, (yhot as f64 * scale) as u32)
@@ -3541,12 +3568,12 @@ impl ApplicationHandler<Packet> for XpraClient {
             // measured here because this is the first callback that hands us an `ActiveEventLoop`,
             // which is what winit enumerates monitors through. Kept on `self` so the second hello
             // that answers an authentication challenge reports the same layout.
-            self.scale = display_scale(event_loop);
+            self.screen_scale = display_scale(event_loop);
+            self.unscaled_origin = layout_origin(&local_monitors(event_loop, 1.0));
+            self.measure_display(event_loop, self.screen_scale);
             if self.scale != 1.0 {
                 info!("scaling windows by {} (set {}=off to disable)", self.scale, scaling::ENV);
             }
-            self.monitors = local_monitors(event_loop, self.scale);
-            self.desktop_size = total_display_size(&self.monitors);
             match self.desktop_size {
                 Some((w, h)) => info!("local display size: {w}x{h}"),
                 None => warn!("no local display size to report to the server"),

@@ -10,6 +10,9 @@
 // not act on anyway: it applies a client's `dpi` only after it has configured the virtual screen,
 // and only through xsettings (xpra server/subsystem/display.py `add_new_client`).
 //
+// The exception is a server that does have its applications draw for this display, which is sharp
+// at any factor: it says so in its hello, and we then only scale by what is left (`remaining`).
+//
 // One factor for the whole session, taken from the primary monitor. xpra has one coordinate space
 // per session, so a window dragged to a monitor of a different scale cannot be given a different
 // one; winit resizes it on the way (ScaleFactorChanged), which we then report like any resize.
@@ -39,6 +42,17 @@ pub fn session_scale(setting: Option<&str>, display: Option<f64>) -> f64 {
     // a factor below 1 would make windows *smaller* than the server's pixels; beyond 4 nothing
     // real needs it and the server's virtual screen would get tiny
     scale.clamp(1.0, 4.0)
+}
+
+/// The resolution of a display of this scale: a whole number, since xpra's own server refuses any
+/// packet with a fraction in it.
+pub fn dpi(scale: f64) -> u32 {
+    (scale * 96.0).round() as u32
+}
+
+/// What is left to scale by when the server's applications already draw at `drawn` dpi.
+pub fn remaining(scale: f64, drawn: u32) -> f64 {
+    (dpi(scale) as f64 / drawn as f64).max(1.0)
 }
 
 /// A local (physical) coordinate or size in server (logical) pixels.
@@ -128,6 +142,18 @@ mod tests {
         assert_eq!(session_scale(Some("0.5"), None), 1.0);
         assert_eq!(session_scale(Some("9"), None), 4.0);
         assert_eq!(session_scale(None, Some(f64::NAN)), 1.0);
+    }
+
+    #[test]
+    fn scales_by_what_the_server_does_not() {
+        assert_eq!(dpi(1.5), 144);
+        assert_eq!(remaining(1.5, 96), 1.5);
+        assert_eq!(remaining(1.5, 144), 1.0);
+        assert_eq!(remaining(3.0, 144), 2.0);
+        // drawn for a denser display than this one: larger, but still sharp
+        assert_eq!(remaining(1.0, 144), 1.0);
+        // a factor that is no whole number of dpi
+        assert_eq!(remaining(1.337, dpi(1.337)), 1.0);
     }
 
     #[test]
