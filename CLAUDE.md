@@ -488,7 +488,8 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     Works on every platform, so it is the universal fallback (Windows without GnuPG in particular).
   - `connect_dialog.rs`: the **connection dialog** (`ConnectDialog`), shown when the binary is started with no
     argument at all — protocol drop-down (`tcp`/`ssl`/`ws`/`wss`/`ssh`, each pre-filling the port with its
-    default: 10000, or 22 for ssh), host, port, optional username and password, plus `Cancel`/`Connect`. It only
+    default: 10000, or 22 for ssh), host, port, a display (ssh only, beside the port), optional username and
+    password, plus `Cancel`/`Connect`. It only
     *collects*: `handle_key`/`handle_mouse` return a `ConnectAction`, whose `Connect(ConnectDetails)` carries a
     URI in exactly the form `parse_target` takes on the command line (`build_uri`, unit-tested against
     `parse_target`) plus the username/password. Connecting, and the state machine around it, live in `main.rs`.

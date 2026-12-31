@@ -139,9 +139,10 @@ is an error rather than something to connect to, so a mistyped option can never 
 
 Started **without any argument**, the client opens a small connection dialog instead of exiting: a protocol
 drop-down (which pre-fills the port with that protocol's default — 10000, or 22 for `ssh`), a host, a port, and
-an optional username and password, plus **Cancel** and **Connect**. `Tab` moves between the fields, the arrow
-keys pick the protocol, `Enter` connects and `Esc` cancels (exit status `0`). The connection is made in the
-background, so the dialog stays responsive and reports a failure (wrong port, no server, bad certificate, ...)
+an optional username and password, plus **Cancel** and **Connect**. `ssh` also takes an optional display, which
+is needed when the remote user has more than one session running (`xpra list` shows them). `Tab` moves between
+the fields, the arrow keys pick the protocol, `Enter` connects and `Esc` cancels (exit status `0`). The
+connection is made in the background, so the dialog stays responsive and reports a failure (wrong port, no server, bad certificate, ...)
 in place, ready for another attempt, rather than exiting.
 
 The username is only part of the connection itself for `ssh` (`ssh://USER@HOST/`); for the other protocols it is

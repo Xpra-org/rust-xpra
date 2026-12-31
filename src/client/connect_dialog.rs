@@ -1,7 +1,8 @@
 // The connection dialog, shown when the client is started with no target on the command line. It
 // collects everything `net::uri::parse_target` would otherwise get from argv - protocol, host, port
-// and (for ssh) the username - plus an optional password to answer the server's authentication
-// challenge with, and hands the lot back as a URI in exactly the form the command line accepts.
+// and (for ssh) the username and display - plus an optional password to answer the server's
+// authentication challenge with, and hands the lot back as a URI in exactly the form the command
+// line accepts.
 //
 // Like AuthDialog, and for the same reason (there is no widget toolkit here - windows are
 // server-rendered pixels), it is a plain winit window painted through softbuffer, with its text
@@ -66,6 +67,7 @@ enum Focus {
     Protocol,
     Host,
     Port,
+    Display, // ssh only: which of the user's sessions on that host to attach to
     Username,
     Password,
     Cancel,
@@ -73,10 +75,11 @@ enum Focus {
 }
 
 // Tab order, which is also the top-to-bottom, left-to-right order things are drawn in.
-const FOCUS_ORDER: [Focus; 7] = [
+const FOCUS_ORDER: [Focus; 8] = [
     Focus::Protocol,
     Focus::Host,
     Focus::Port,
+    Focus::Display,
     Focus::Username,
     Focus::Password,
     Focus::Cancel,
@@ -84,16 +87,21 @@ const FOCUS_ORDER: [Focus; 7] = [
 ];
 
 impl Focus {
-    // the four editable text fields, as opposed to the drop-down and the two buttons: only these
+    // the editable text fields, as opposed to the drop-down and the two buttons: only these
     // take typed characters (and so only these treat Space as text rather than as "activate").
     fn text_field(self) -> bool {
-        matches!(self, Focus::Host | Focus::Port | Focus::Username | Focus::Password)
+        matches!(self, Focus::Host | Focus::Port | Focus::Display | Focus::Username | Focus::Password)
     }
 }
 
-// The rows of the text fields; row 0 is the protocol drop-down.
-const TEXT_ROWS: [(i32, Focus); 4] =
-    [(1, Focus::Host), (2, Focus::Port), (3, Focus::Username), (4, Focus::Password)];
+// The rows of the text fields; row 0 is the protocol drop-down. The display shares the port's row.
+const TEXT_ROWS: [(i32, Focus); 5] = [
+    (1, Focus::Host),
+    (2, Focus::Port),
+    (2, Focus::Display),
+    (3, Focus::Username),
+    (4, Focus::Password),
+];
 
 // The dialog is laid out in the units of a 100% display and scaled to physical pixels through
 // `px()`, since softbuffer hands us a physical-pixel framebuffer. Only the design *width* is fixed:
@@ -105,6 +113,9 @@ const DESIGN_H: i32 = 270;
 const MARGIN: i32 = 16;
 const LABEL_X: i32 = 16;
 const FIELD_X: i32 = 96; // past the widest label ("Protocol"/"Username"/"Password", 8 characters)
+const PORT_W: i32 = 110; // the port field when the display is beside it
+const DISPLAY_LABEL_X: i32 = FIELD_X + PORT_W + 16;
+const DISPLAY_X: i32 = DISPLAY_LABEL_X + 64;
 const ROW_Y: i32 = 44;
 const ROW_H: i32 = 32;
 const FIELD_H: i32 = 24;
@@ -134,6 +145,7 @@ pub struct ConnectDialog {
     dropdown: bool,
     host: Field,
     port: Field,
+    display: Field,
     username: Field,
     password: Field,
     focus: Focus,
@@ -179,6 +191,7 @@ impl ConnectDialog {
             dropdown: false,
             host: Field::new(Kind::Text, ""),
             port: Field::new(Kind::Port, &PROTOCOLS[0].1.to_string()),
+            display: Field::new(Kind::Text, ""),
             username: Field::new(Kind::Text, ""),
             password: Field::new(Kind::Password, ""),
             // the host is the one thing the user must type, so start there.
@@ -213,11 +226,30 @@ impl ConnectDialog {
         }
     }
 
+    // the text fields on show: only ssh has a display to choose.
+    fn text_fields(&self) -> impl Iterator<Item = (i32, Focus)> + use<> {
+        let ssh = self.ssh();
+        TEXT_ROWS.into_iter().filter(move |(_, focus)| ssh || *focus != Focus::Display)
+    }
+
+    fn text_rect(&self, row: i32, focus: Focus) -> Rect {
+        let mut rect = self.field_rect(row);
+        match focus {
+            Focus::Port if self.ssh() => rect.w = self.px(PORT_W),
+            Focus::Display => {
+                let x = self.px(DISPLAY_X);
+                rect.w -= x - rect.x;
+                rect.x = x;
+            }
+            _ => {}
+        }
+        rect
+    }
+
     // the line of text inside a field.
-    fn text_area(&self, row: i32) -> Rect {
-        let rect = self.field_rect(row);
+    fn text_area(&self, rect: &Rect) -> Rect {
         let pad = self.px(PAD);
-        Rect { x: rect.x + pad, y: self.centre_y(&rect), w: rect.w - 2 * pad, h: self.font.height() }
+        Rect { x: rect.x + pad, y: self.centre_y(rect), w: rect.w - 2 * pad, h: self.font.height() }
     }
 
     // one row of the open protocol drop-down, drawn as an overlay below the protocol field.
@@ -273,11 +305,12 @@ impl ConnectDialog {
         }
 
         self.text(LABEL_X, 14, "Connect to an Xpra server", FG);
-        self.draw_box(0, "Protocol", Focus::Protocol);
-        let area = self.text_area(0);
+        let rect = self.field_rect(0);
+        self.draw_box(&rect, LABEL_X, "Protocol", Focus::Protocol);
+        let area = self.text_area(&rect);
         self.text_px(area.x, area.y, PROTOCOLS[self.protocol].0, FG);
         self.draw_arrow();
-        for (row, focus) in TEXT_ROWS {
+        for (row, focus) in self.text_fields() {
             self.draw_field(row, focus);
         }
 
@@ -294,9 +327,8 @@ impl ConnectDialog {
         self.present();
     }
 
-    fn draw_box(&mut self, row: i32, label: &str, focus: Focus) {
-        let rect = self.field_rect(row);
-        self.text_px(self.px(LABEL_X), self.centre_y(&rect), label, FG);
+    fn draw_box(&mut self, rect: &Rect, label_x: i32, label: &str, focus: Focus) {
+        self.text_px(self.px(label_x), self.centre_y(rect), label, FG);
         fill_rect(&mut self.framebuffer, self.width as usize, rect.x, rect.y, rect.w, rect.h, FIELD_BG);
         let border = if self.focus == focus { ACCENT } else { BORDER };
         outline(&mut self.framebuffer, self.width as usize, rect.x, rect.y, rect.w, rect.h, border);
@@ -306,14 +338,18 @@ impl ConnectDialog {
         let (label, placeholder) = match focus {
             Focus::Host => ("Host", "hostname or IP address"),
             Focus::Port => ("Port", ""),
+            Focus::Display => ("Display", "optional"),
             Focus::Username => ("Username", "optional"),
             _ => ("Password", "optional"),
         };
-        self.draw_box(row, label, focus);
-        let area = self.text_area(row);
+        let label_x = if focus == Focus::Display { DISPLAY_LABEL_X } else { LABEL_X };
+        let rect = self.text_rect(row, focus);
+        self.draw_box(&rect, label_x, label, focus);
+        let area = self.text_area(&rect);
         let field = match focus {
             Focus::Host => &mut self.host,
             Focus::Port => &mut self.port,
+            Focus::Display => &mut self.display,
             Focus::Username => &mut self.username,
             _ => &mut self.password,
         };
@@ -437,7 +473,7 @@ impl ConnectDialog {
         }
         let over_text = !self.dropdown
             && !self.connecting()
-            && TEXT_ROWS.iter().any(|(row, _)| self.field_rect(*row).contains(self.pointer));
+            && self.text_fields().any(|(row, focus)| self.text_rect(row, focus).contains(self.pointer));
         self.window.set_cursor(if over_text { CursorIcon::Text } else { CursorIcon::Default });
     }
 
@@ -481,8 +517,8 @@ impl ConnectDialog {
             self.dropdown = true;
             return ConnectAction::None;
         }
-        for (row, focus) in TEXT_ROWS {
-            if self.field_rect(row).contains(pointer) {
+        for (row, focus) in self.text_fields() {
+            if self.text_rect(row, focus).contains(pointer) {
                 // shift extends the selection of the field being edited, not of another one:
                 let extend = self.modifiers.shift_key() && self.focus == focus;
                 self.focus = focus;
@@ -571,6 +607,7 @@ impl ConnectDialog {
         match self.focus {
             Focus::Host => Some(&mut self.host),
             Focus::Port => Some(&mut self.port),
+            Focus::Display => Some(&mut self.display),
             Focus::Username => Some(&mut self.username),
             Focus::Password => Some(&mut self.password),
             _ => None,
@@ -580,7 +617,11 @@ impl ConnectDialog {
     fn step(&mut self, delta: i32) {
         let count = FOCUS_ORDER.len() as i32;
         let current = FOCUS_ORDER.iter().position(|f| *f == self.focus).unwrap_or(0) as i32;
-        self.set_focus(FOCUS_ORDER[(((current + delta) % count + count) % count) as usize]);
+        let mut next = ((current + delta) % count + count) % count;
+        if FOCUS_ORDER[next as usize] == Focus::Display && !self.ssh() {
+            next += delta;
+        }
+        self.set_focus(FOCUS_ORDER[next as usize]);
     }
 
     // focus moved by anything but a click selects the field's text, so that typing replaces it.
@@ -600,6 +641,10 @@ impl ConnectDialog {
         let count = PROTOCOLS.len() as i32;
         let index = ((self.protocol as i32 + delta) % count + count) % count;
         self.set_protocol(index as usize);
+    }
+
+    fn ssh(&self) -> bool {
+        PROTOCOLS[self.protocol].0 == "ssh"
     }
 
     fn set_protocol(&mut self, index: usize) {
@@ -635,11 +680,18 @@ impl ConnectDialog {
                 return ConnectAction::None;
             }
         };
+        // `:100` and `100` are the same display.
+        let display = self.display.text().trim().trim_start_matches(':').to_string();
+        if self.ssh() && display.contains(|c: char| c.is_whitespace() || c == '/') {
+            self.status = Status::Error("the display contains invalid characters".to_string());
+            self.set_focus(Focus::Display);
+            return ConnectAction::None;
+        }
         let scheme = PROTOCOLS[self.protocol].0;
         let username = non_empty(&self.username.text());
         self.status = Status::None;
         ConnectAction::Connect(ConnectDetails {
-            uri: build_uri(scheme, &host, port, username.as_deref()),
+            uri: build_uri(scheme, &host, port, username.as_deref(), &display),
             username,
             password: non_empty(&self.password.text()),
         })
@@ -648,7 +700,7 @@ impl ConnectDialog {
 
 // Assemble the validated fields into a URI in the form `net::uri::parse_target` accepts from the
 // command line.
-fn build_uri(scheme: &str, host: &str, port: u16, username: Option<&str>) -> String {
+fn build_uri(scheme: &str, host: &str, port: u16, username: Option<&str>, display: &str) -> String {
     // a bare IPv6 address has to be bracketed for `host:port` to be unambiguous (which is what
     // `host_only` and TcpStream::connect expect); do it for the user rather than fail.
     let host = if host.contains(':') && !host.starts_with('[') {
@@ -656,12 +708,13 @@ fn build_uri(scheme: &str, host: &str, port: u16, username: Option<&str>) -> Str
     } else {
         host.to_string()
     };
-    // ssh is the one scheme `parse_target` reads a `user@` authority from; for the others the
-    // username only goes into our `hello` (see client::send_hello).
-    match username {
-        Some(username) if scheme == "ssh" => format!("{scheme}://{username}@{host}:{port}/"),
-        _ => format!("{scheme}://{host}:{port}/"),
+    // ssh is the one scheme `parse_target` reads a `user@` authority and a display from; for the
+    // others the username only goes into our `hello` (see client::send_hello).
+    if scheme != "ssh" {
+        return format!("{scheme}://{host}:{port}/");
     }
+    let user = username.map(|name| format!("{name}@")).unwrap_or_default();
+    format!("{scheme}://{user}{host}:{port}/{display}")
 }
 
 fn non_empty(value: &str) -> Option<String> {
@@ -691,21 +744,26 @@ mod tests {
 
     #[test]
     fn dialog_uris_are_parseable_targets() {
-        let target = parse_target(&build_uri("tcp", "localhost", 10000, None)).unwrap();
+        let target = parse_target(&build_uri("tcp", "localhost", 10000, None, "")).unwrap();
         assert_eq!(target.scheme, Scheme::Tcp);
         assert_eq!(target.address, "localhost:10000");
         assert_eq!(target.username, None);
         // ssh is the only scheme that carries the username in the URI:
-        let target = parse_target(&build_uri("ssh", "example.org", 22, Some("user"))).unwrap();
+        let target = parse_target(&build_uri("ssh", "example.org", 22, Some("user"), "")).unwrap();
         assert_eq!(target.scheme, Scheme::Ssh);
         assert_eq!(target.address, "example.org:22");
         assert_eq!(target.username.as_deref(), Some("user"));
         assert_eq!(target.path, "");
-        // ... the others keep it out of the address, since it would break the connect:
-        let target = parse_target(&build_uri("tcp", "example.org", 10000, Some("user"))).unwrap();
-        assert_eq!(target.address, "example.org:10000");
+        // ... and a display, with or without a username:
+        let target = parse_target(&build_uri("ssh", "example.org", 22, Some("user"), "100")).unwrap();
+        assert_eq!((target.address.as_str(), target.path.as_str()), ("example.org:22", "100"));
+        let target = parse_target(&build_uri("ssh", "::1", 22, None, "100")).unwrap();
+        assert_eq!((target.address.as_str(), target.path.as_str()), ("[::1]:22", "100"));
+        // the others keep both out of the address, since they would break the connect:
+        let target = parse_target(&build_uri("tcp", "example.org", 10000, Some("user"), "100")).unwrap();
+        assert_eq!((target.address.as_str(), target.path.as_str()), ("example.org:10000", "/"));
         // a bare IPv6 address gets bracketed so that host and port stay separable:
-        let target = parse_target(&build_uri("wss", "::1", 443, None)).unwrap();
+        let target = parse_target(&build_uri("wss", "::1", 443, None, "")).unwrap();
         assert_eq!(target.scheme, Scheme::WebSocketTls);
         assert_eq!(target.address, "[::1]:443");
         assert_eq!(target.path, "/");
@@ -714,7 +772,7 @@ mod tests {
     #[test]
     fn every_protocol_is_a_supported_scheme() {
         for (scheme, port) in PROTOCOLS {
-            let target = build_uri(scheme, "localhost", port, None);
+            let target = build_uri(scheme, "localhost", port, None, "");
             assert!(parse_target(&target).is_ok(), "{target} should be a valid target");
         }
     }
