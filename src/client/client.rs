@@ -1124,7 +1124,8 @@ impl XpraClient {
             "user": env::var("USER").unwrap_or("".into()),
             "username": username,
             "hostname": env::var("HOSTNAME").unwrap_or("".into()),
-            "uuid": machine_uid::get().unwrap(),
+            // empty is what the server takes for a client without one: a container, say, has no machine id
+            "uuid": machine_uid::get().unwrap_or_default(),
         }]);
         if let Some((response, client_salt)) = reply {
             // both are ASCII (response is hex; we deliberately use a hex client_salt too) so they
