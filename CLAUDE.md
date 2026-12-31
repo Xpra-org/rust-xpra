@@ -607,7 +607,8 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     tray call is an extra `#[cfg(windows)]` step after it.
   - `link.rs`: **is anybody at the other end?** The reader counts the bytes it gets (`Counted`) and the ping loop
     compares: 3 pings (15 s) without a single one is `Silent` (windows and tray say *not responding*), 12 (60 s)
-    is `Dead`. `start_hello_timer` gives the server 60 s for its first packet. Both end in `give_up`, which records
+    is `Dead`. `start_hello_timer` gives the server 60 s for its first packet. `--timeout` changes all of these
+    (`Limits`), and adds the only limit there is on connecting itself (`connect_within`, main.rs). Both end in `give_up`, which records
     the verdict and calls `Connection::abort`, since the reader or the UI thread may be blocked on that very
     connection; the reader then fails and reports the verdict. **On Windows `shutdown` alone does not wake a call
     that is already blocked**, hence the `CancelIoEx` in `abort_tcp` (`net/connection.rs`).

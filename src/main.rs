@@ -9,7 +9,7 @@ use std::process;
 use std::sync::Arc;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use log::{debug, error, info, warn, LevelFilter};
 use softbuffer::Context;
 use winit::application::ApplicationHandler;
@@ -26,6 +26,7 @@ use xpra::net::{ssh, tls, websocket};
 mod client;
 use client::client::{client_packet, XpraClient};
 use client::connect_dialog::{ConnectAction, ConnectDetails, ConnectDialog};
+use client::link::Limits;
 use client::mmap::MmapArea;
 use client::remote_logging::{self, LogSink};
 use client::signals;
@@ -93,6 +94,10 @@ Options:
       --ssh=COMMAND                   the ssh to run for an ssh:// target, with its own
                                       options, e.g. a ProxyCommand. Each option is a word
                                       of its own; one with spaces goes in quotes (below)
+      --timeout=SECONDS               give up on a server that has not answered in this
+                                      time, connecting included, and on a session that
+                                      has gone quiet for as long (60 by default, with no
+                                      limit of our own on connecting)
       --reconnect=yes                 when the connection is lost, connect again with the
                                       same arguments, for about 10 minutes. Not when the
                                       server ends the session (no by default)
@@ -141,6 +146,8 @@ struct Options {
     // that is not on the remote login shell's PATH; `--ssh=COMMAND`: the ssh to run, with its
     // own options - see net::ssh.
     ssh: ssh::Settings,
+    // `--timeout=SECONDS`: see `connect_within` and client::link::Limits.
+    timeout: Option<Duration>,
     // `--reconnect=yes`: make another connection when one is lost.
     reconnect: bool,
     // `--disconnect=TARGET`: don't connect to anything, end the client that is connected there.
@@ -170,6 +177,13 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             _ if arg.starts_with("--ssh=") => {
                 let command = ssh::split_command(&arg["--ssh=".len()..]).map_err(|e| format!("--ssh: {e}"))?;
                 options.ssh.command = Some(command);
+            }
+            _ if arg.starts_with("--timeout=") => {
+                let seconds = &arg["--timeout=".len()..];
+                match seconds.parse::<u32>() {
+                    Ok(seconds) if seconds > 0 => options.timeout = Some(Duration::from_secs(seconds.into())),
+                    _ => return Err(format!("--timeout takes a number of seconds, not {seconds:?}")),
+                }
             }
             "--reconnect=yes" => options.reconnect = true,
             "--reconnect=no" => options.reconnect = false,
@@ -219,6 +233,7 @@ fn run(log_sink: LogSink) -> ExitCode {
     // with a target on the command line we connect before doing anything else, so that a bad
     // address is reported (and exited on) without ever opening a window. With no argument, the
     // connection dialog collects one instead - see AppState below.
+    let since = Instant::now();
     let session = match &options.target {
         Some(target_str) => {
             let target = match parse_target(target_str) {
@@ -229,7 +244,7 @@ fn run(log_sink: LogSink) -> ExitCode {
                     return ExitCode::ArgumentMismatch;
                 }
             };
-            match connect(&target, &verify_tls, &ssh_settings) {
+            match connect_within(options.timeout, target, verify_tls.clone(), ssh_settings.clone()) {
                 Ok(connection) => Some((connection, target_str.clone())),
                 Err((exit_code, message)) => {
                     error!("{}", message);
@@ -263,6 +278,8 @@ fn run(log_sink: LogSink) -> ExitCode {
 
     let mut app = App::new(proxy, decode_tx, log_sink, mmap, verify_tls, ssh_settings);
     app.reconnect = options.reconnect;
+    app.timeout = options.timeout;
+    app.since = since;
     if let Some((connection, target)) = session {
         // args[1] as typed, rather than the parsed target: it is what the user will recognise in
         // the system tray's tooltip and menu header (see client/tray.rs).
@@ -324,6 +341,9 @@ struct App {
     // worker thread hands the outcome back on (see start_connect / finish_connect).
     pending: Option<ConnectDetails>,
     connect_rx: Option<Receiver<Result<Connection, (ExitCode, String)>>>,
+    // `--timeout`, and when the last connection attempt began
+    timeout: Option<Duration>,
+    since: Instant,
     // `--reconnect`, and what outlives the client whose connection was lost while there is none:
     // which attempt this is, the name of the session and the tray icon.
     reconnect: bool,
@@ -367,6 +387,8 @@ impl App {
             ssh_settings,
             pending: None,
             connect_rx: None,
+            timeout: None,
+            since: Instant::now(),
             reconnect: false,
             retry: None,
             #[cfg(windows)]
@@ -394,6 +416,10 @@ impl App {
         client.username = username;
         client.password = password;
         client.reconnect = self.reconnect;
+        if let Some(limit) = self.timeout {
+            client.limits = Limits::within(limit);
+            client.since = self.since;
+        }
         client
     }
 
@@ -510,9 +536,11 @@ impl App {
         let proxy = self.proxy.clone();
         let verify_tls = self.verify_tls.clone();
         let ssh_settings = self.ssh_settings.clone();
+        let timeout = self.timeout;
+        self.since = Instant::now() + delay;
         thread::Builder::new().name("connect".to_string()).spawn(move || {
             thread::sleep(delay);
-            let _ = tx.send(connect(&target, &verify_tls, &ssh_settings));
+            let _ = tx.send(connect_within(timeout, target, verify_tls, ssh_settings));
             let _ = proxy.send_event(client_packet(CONNECT_RESULT, ""));
         }).unwrap();
     }
@@ -652,6 +680,25 @@ fn tcp_connect(address: &str) -> Result<TcpStream, String> {
         .map_err(|e| format!("failed to connect to {address:?} {addresses:?}: {e}"))?;
     debug!("connected to {address:?}");
     Ok(stream)
+}
+
+// `connect`, but for no longer than `--timeout`. It gets a thread of its own, that is left behind
+// when the time is up: nothing can interrupt a name lookup, and this way there is one limit for
+// that, the tcp connection and the tls and websocket handshakes together. If it does get through
+// later, nobody is there to receive the connection, which closes it.
+fn connect_within(limit: Option<Duration>, target: Target, verify_tls: tls::Verify, ssh_settings: ssh::Settings)
+                  -> Result<Connection, (ExitCode, String)> {
+    let Some(limit) = limit else {
+        return connect(&target, &verify_tls, &ssh_settings);
+    };
+    let address = target.address.clone();
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+        let _ = tx.send(connect(&target, &verify_tls, &ssh_settings));
+    });
+    rx.recv_timeout(limit).unwrap_or_else(|_| {
+        Err((ExitCode::ConnectionFailed, format!("failed to connect to {address:?} in {} seconds", limit.as_secs())))
+    })
 }
 
 // Failures here mean we never had a session at all, so they map to the "failed to connect"
@@ -856,6 +903,30 @@ mod tests {
         };
         assert_eq!(error.0, ExitCode::ArgumentMismatch);
         assert!(error.1.starts_with("--ssh only applies to ssh://"), "{}", error.1);
+    }
+
+    #[test]
+    fn the_timeout_is_a_number_of_seconds() {
+        assert_eq!(parse(&["ssh://node/2"]).unwrap().timeout, None);
+        assert_eq!(parse(&["--timeout=10", "ssh://node/2"]).unwrap().timeout, Some(Duration::from_secs(10)));
+        for bad in ["--timeout", "--timeout=", "--timeout=0", "--timeout=-1", "--timeout=10s"] {
+            assert!(parse(&[bad, "ssh://node/2"]).is_err(), "{bad}");
+        }
+    }
+
+    // a server that accepts the connection, and then never answers the websocket handshake
+    #[test]
+    fn connecting_ends_when_the_time_is_up() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = parse_target(&format!("ws://{}/", listener.local_addr().unwrap())).unwrap();
+        let start = Instant::now();
+        let Err((exit_code, message)) = connect_within(Some(Duration::from_secs(1)), target,
+                                                       tls::Verify::System, ssh::Settings::default()) else {
+            panic!("connected to a server that never answered");
+        };
+        assert_eq!(exit_code, ExitCode::ConnectionFailed);
+        assert!(message.ends_with("in 1 seconds"), "{message}");
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

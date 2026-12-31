@@ -6,17 +6,40 @@ use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use xpra::net::connection::Connection;
 
-// how long the server has to answer our hello, ssh's own connection included
-const HELLO_TIMEOUT: Duration = Duration::from_secs(60);
-// Pings that go by with nothing at all from the server, not just no echo: a slow connection busy
-// with a large picture is not a dead one. Counted rather than timed, so that the time a laptop
-// spends asleep does not add up.
+// How long to wait for the server: a minute, or `--timeout`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    // for the answer to our hello, ssh's own connection included
+    pub answer: Duration,
+    // How often it is pinged once the session is up. A few seconds also keeps its view of our
+    // latency fresh without being chatty; xpra's own client pings on a similar cadence.
+    pub ping: Duration,
+    // Pings that go by with nothing at all from the server, not just no echo: a slow connection
+    // busy with a large picture is not a dead one. Counted rather than timed, so that the time a
+    // laptop spends asleep does not add up.
+    pub dead_pings: u32,
+}
+
 const SILENT_PINGS: u32 = 3;
-pub const DEAD_PINGS: u32 = 12;
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { answer: Duration::from_secs(60), ping: Duration::from_secs(5), dead_pings: 12 }
+    }
+}
+
+impl Limits {
+    // Pinging often enough to tell within `limit`. That takes one ping less than fit in it, as
+    // the server can stop answering right after the one before the first that is counted.
+    pub fn within(limit: Duration) -> Self {
+        let ping = (limit / 7).min(Limits::default().ping);
+        Limits { answer: limit, ping, dead_pings: (limit.as_millis() / ping.as_millis()) as u32 - 1 }
+    }
+}
 
 #[derive(Default)]
 pub struct Link {
@@ -70,11 +93,15 @@ impl Read for Counted {
     }
 }
 
-pub fn start_hello_timer(link: Arc<Link>, stream: Connection) {
+pub fn no_answer(limit: Duration) -> String {
+    format!("no answer from the server in {} seconds", limit.as_secs())
+}
+
+pub fn start_hello_timer(link: Arc<Link>, stream: Connection, since: Instant, limit: Duration) {
     thread::Builder::new().name("hello-timer".to_string()).spawn(move || {
-        thread::sleep(HELLO_TIMEOUT);
+        thread::sleep(limit.saturating_sub(since.elapsed()));
         if !link.answered.load(Relaxed) && !link.is_closed() {
-            link.give_up(&stream, format!("no answer from the server in {} seconds", HELLO_TIMEOUT.as_secs()));
+            link.give_up(&stream, no_answer(limit));
         }
     }).unwrap();
 }
@@ -91,23 +118,28 @@ pub enum Pulse {
 }
 
 // Checked with every ping we send.
-#[derive(Default)]
 pub struct Silence {
     reads: u64,
     pings: u32,
+    dead_pings: u32,
 }
 
 impl Silence {
+    pub fn new(dead_pings: u32) -> Self {
+        Silence { reads: 0, pings: 0, dead_pings }
+    }
+
     pub fn check(&mut self, reads: u64) -> Pulse {
         if reads != self.reads {
             let was_silent = self.pings >= SILENT_PINGS;
-            *self = Silence { reads, pings: 0 };
+            self.reads = reads;
+            self.pings = 0;
             return if was_silent { Pulse::Back } else { Pulse::Steady };
         }
         self.pings += 1;
         match self.pings {
             SILENT_PINGS => Pulse::Silent,
-            DEAD_PINGS.. => Pulse::Dead,
+            pings if pings >= self.dead_pings => Pulse::Dead,
             _ => Pulse::Steady,
         }
     }
@@ -118,11 +150,24 @@ impl Silence {
 mod tests {
     use super::*;
     use std::net::{TcpListener, TcpStream};
-    use std::time::Instant;
+
+    #[test]
+    fn a_shorter_limit_pings_more_often() {
+        for seconds in [1, 5, 10, 30, 60, 300] {
+            let limit = Duration::from_secs(seconds);
+            let limits = Limits::within(limit);
+            // from the last answer: the ping that got it, and then those that get none
+            let dead = limits.ping * (limits.dead_pings + 1);
+            assert!(dead <= limit && dead >= limit * 9 / 10, "{limits:?}");
+            assert!(limits.dead_pings > SILENT_PINGS && limits.ping <= Duration::from_secs(5), "{limits:?}");
+        }
+        assert_eq!(Limits::within(Duration::from_secs(60)).ping, Limits::default().ping);
+    }
 
     #[test]
     fn a_server_that_goes_quiet_is_silent_and_then_dead() {
-        let mut silence = Silence::default();
+        const DEAD_PINGS: u32 = 12;
+        let mut silence = Silence::new(DEAD_PINGS);
         assert_eq!(silence.check(7), Pulse::Steady);
         let pulses: Vec<Pulse> = (1..=DEAD_PINGS).map(|_| silence.check(7)).collect();
         for (i, pulse) in pulses.iter().enumerate() {
@@ -137,7 +182,7 @@ mod tests {
 
     #[test]
     fn a_server_that_answers_again_starts_over() {
-        let mut silence = Silence::default();
+        let mut silence = Silence::new(12);
         for _ in 0..SILENT_PINGS {
             silence.check(0);
         }

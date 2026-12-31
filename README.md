@@ -131,6 +131,7 @@ cargo build
 ./target/debug/xpra --verify-tls=false ssl://HOST:PORT/    # skip certificate verification
 ./target/debug/xpra --remote-xpra=/opt/xpra/bin/xpra ssh://HOST/10   # remote xpra off PATH
 ./target/debug/xpra "--ssh=ssh '-oProxyCommand=relay %h %p'" ssh://HOST/10   # ssh with its own options
+./target/debug/xpra --timeout=10 ssh://HOST/10          # give up on a server that takes longer to answer
 ./target/debug/xpra --reconnect=yes ssh://HOST/10       # connect again when the connection is lost
 ./target/debug/xpra --disconnect=ssh://HOST/10          # end the client connected there (MS Windows)
 ./target/debug/xpra --help          # or -h: the same list, plus the environment variables
@@ -223,6 +224,10 @@ is `ssh` with a terminal to ask on, where it may be waiting for somebody to type
 Once the session is up, a server that sends nothing at all for 15 seconds, pings included, has the windows and the
 tray icon marked as *not responding*. After 60 seconds the connection counts as lost (status `1`). A server that
 does not do pings (`--pings=0`, `--minimal`) is not watched like this.
+
+`--timeout=SECONDS` replaces those 60 seconds in both cases, and has a session marked as not responding after about
+half of that. It also counts the time it takes to connect, up to the TLS and websocket handshakes, which otherwise has no
+limit but the system's: some 20 seconds, on MS Windows, for a host that is not there.
 
 `--reconnect=yes` then connects again with the same arguments, 24 times over about 10 minutes. The windows close, and
 the server sends them again. This is only for connections that are lost: when the server ends the session, or `ssh` gets

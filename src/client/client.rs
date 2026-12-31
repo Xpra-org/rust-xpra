@@ -53,7 +53,7 @@ use super::audio::{
 use super::clipboard::start_clipboard_loop;
 use super::draw_decoder;
 use super::keymap;
-use super::link::{self, Counted, Link, Pulse, Silence};
+use super::link::{self, Counted, Limits, Link, Pulse, Silence};
 use super::mmap::{self, MmapArea};
 use super::pinentry::{find_pinentry, spawn_pinentry};
 use super::dock;
@@ -94,10 +94,6 @@ fn clipboard_data_text(data: &Yaml) -> Option<String> {
     }
     None
 }
-
-// How often we send our own `ping` once the session is up. A few seconds keeps the server's view
-// of our latency fresh without being chatty; xpra's own client pings on a similar cadence.
-const PING_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default, PartialEq)]
 struct WindowSizeConstraints {
@@ -516,6 +512,10 @@ pub struct XpraClient {
     pub exit_code: Option<ExitCode>,
     // what this connection's threads share about it (client/link.rs)
     link: Arc<Link>,
+    // how long to wait for the server, and since when: `--timeout` includes the time that
+    // connecting took
+    pub limits: Limits,
+    pub since: Instant,
     // a write has failed: nothing more is sent, while the reader thread gets to what the server
     // may have said last
     write_failed: bool,
@@ -805,6 +805,8 @@ impl XpraClient {
             pending_challenge: None,
             exit_code: None,
             link: Arc::default(),
+            limits: Limits::default(),
+            since: Instant::now(),
             write_failed: false,
             silent: false,
             reconnect: false,
@@ -1529,9 +1531,10 @@ impl XpraClient {
         let proxy = self.proxy.clone();
         let link = self.link.clone();
         let stream = self.stream.try_clone().unwrap();
-        let mut silence = Silence::default();
+        let limits = self.limits;
+        let mut silence = Silence::new(limits.dead_pings);
         thread::Builder::new().name("ping".to_string()).spawn(move || loop {
-            thread::sleep(PING_INTERVAL);
+            thread::sleep(limits.ping);
             if link.is_closed() {
                 break;
             }
@@ -1540,8 +1543,7 @@ impl XpraClient {
                 Pulse::Silent => { let _ = proxy.send_event(client_packet("server-silent", "yes")); }
                 Pulse::Back => { let _ = proxy.send_event(client_packet("server-silent", "no")); }
                 Pulse::Dead => {
-                    let seconds = link::DEAD_PINGS as u64 * PING_INTERVAL.as_secs();
-                    link.give_up(&stream, format!("no answer from the server in {seconds} seconds"));
+                    link.give_up(&stream, link::no_answer(limits.answer));
                     break;
                 }
             }
@@ -3533,7 +3535,7 @@ impl ApplicationHandler<Packet> for XpraClient {
             self.start_read_loop();
             // no limit on somebody typing a password for ssh, or deciding on a host key
             if !(matches!(self.stream, Connection::Ssh(_)) && ssh::can_ask()) {
-                link::start_hello_timer(self.link.clone(), self.stream.try_clone().unwrap());
+                link::start_hello_timer(self.link.clone(), self.stream.try_clone().unwrap(), self.since, self.limits.answer);
             }
             self.hello_sent = true;
             self.send_hello(None);

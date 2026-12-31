@@ -114,6 +114,11 @@ the python client's
 a backslash is an ordinary character, so a Windows path needs no escaping. Using this
 option with any other kind of target is an error.
 .TP
+.BI \-\-timeout= SECONDS
+Give up on a server that has not answered in this time, connecting included, and on a
+session that has gone quiet for as long. The default is 60, with no limit on connecting
+but the system's.
+.TP
 .B \-\-reconnect=yes
 When the connection is lost, connect again with the same arguments, for about 10
 minutes. This does not apply when the server ends the session, or when
