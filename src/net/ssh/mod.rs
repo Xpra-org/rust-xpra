@@ -250,9 +250,9 @@ mod tests {
 
     #[test]
     fn a_remote_path_replaces_the_name_in_both_the_guard_and_the_proxy() {
-        let script = proxy_script("10", Some("/red/ssd/appl/xpra/bin/xpra"));
-        assert!(script.contains("command -v '/red/ssd/appl/xpra/bin/xpra'"), "{script}");
-        assert!(script.contains("'/red/ssd/appl/xpra/bin/xpra' _proxy '10'"), "{script}");
+        let script = proxy_script("10", Some("/opt/xpra/bin/xpra"));
+        assert!(script.contains("command -v '/opt/xpra/bin/xpra'"), "{script}");
+        assert!(script.contains("'/opt/xpra/bin/xpra' _proxy '10'"), "{script}");
         // the bare name must be gone, or PATH would decide after all
         assert!(!script.contains("'xpra'"), "{script}");
     }

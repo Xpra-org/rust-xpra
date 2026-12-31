@@ -867,8 +867,8 @@ mod tests {
 
     #[test]
     fn the_remote_xpra_path_is_taken_from_the_command_line() {
-        let options = parse(&["--remote-xpra=/red/ssd/appl/xpra/bin/xpra", "ssh://server/100"]).unwrap();
-        assert_eq!(options.ssh.remote_xpra.as_deref(), Some("/red/ssd/appl/xpra/bin/xpra"));
+        let options = parse(&["--remote-xpra=/opt/xpra/bin/xpra", "ssh://server/100"]).unwrap();
+        assert_eq!(options.ssh.remote_xpra.as_deref(), Some("/opt/xpra/bin/xpra"));
         assert_eq!(options.target.as_deref(), Some("ssh://server/100"));
     }
 
