@@ -115,6 +115,55 @@ pub fn read_packet<R: Read>(stream: &mut R) -> Result<RawPacket, Error> {
 }
 
 
+const HEADER_SIZE: usize = 8;
+// how much text to look through for the first packet
+const MAX_SHELL_TEXT: usize = 64 * 1024;
+
+// The first packet of an `ssh://` connection, which can come after some text: whatever the remote
+// login scripts (`~/.bashrc`, `~/.cshrc`, the site's own) print ends up in the same stream, ahead
+// of the packets. It is skipped, and logged. When no packet follows, it is all there is to go by,
+// so the error quotes it.
+pub fn read_first_packet<R: Read>(stream: &mut R) -> Result<RawPacket, Error> {
+    let mut seen: Vec<u8> = Vec::new();
+    loop {
+        let start = seen.len().saturating_sub(HEADER_SIZE);
+        if is_packet_header(&seen[start..]) {
+            if start > 0 {
+                warn!("the remote shell printed {:?}", shell_text(&seen[..start]));
+            }
+            return read_packet(&mut seen[start..].chain(stream));
+        }
+        let mut byte = [0u8; 1];
+        let result = stream.read_exact(&mut byte);
+        if (result.is_err() && !seen.is_empty()) || seen.len() >= MAX_SHELL_TEXT {
+            return Err(Error::new(ErrorKind::InvalidData,
+                                  format!("the remote shell printed {:?} and no xpra server answered", shell_text(&seen))));
+        }
+        result?;
+        seen.push(byte[0]);
+    }
+}
+
+// The start of a packet, or of a chunk that precedes one (see `read_packet`). No text passes for
+// one: either the flags or the chunk index has to be zero, and so does the top byte of the size.
+fn is_packet_header(header: &[u8]) -> bool {
+    let &[magic, flags, compression, index, size, _, _, _] = header else {
+        return false;
+    };
+    // FLAGS_FLUSH is 0x8
+    let kind = if index == 0 { flags & !0x8 == FLAGS_YAML } else { flags == 0 && index < MAX_CHUNK_INDEX };
+    magic == 0x50 && kind && (compression == 0 || compression & 0xf0 == LZ4_FLAG) && size == 0
+}
+
+// The end of it, which is where an error would be, on one line and with nothing a terminal would act on.
+fn shell_text(text: &[u8]) -> String {
+    let text = String::from_utf8_lossy(text);
+    let line = text.split(char::is_control).filter(|part| !part.trim().is_empty()).collect::<Vec<_>>().join(" ");
+    let skip = line.chars().count().saturating_sub(300);
+    line.chars().skip(skip).collect()
+}
+
+
 // Undo the packet compression signalled by the header's "level" byte. Only lz4 is supported (the
 // only compressor we advertise); anything else is a protocol violation on our part and errors.
 fn decompress(compression: u8, payload: &[u8]) -> Result<Vec<u8>, Error> {
@@ -152,7 +201,7 @@ pub fn write_packet(stream: &mut Connection, data: &[u8]) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{make_header, read_packet, RawPacket, MAX_CHUNKS};
+    use super::{make_header, read_first_packet, read_packet, shell_text, RawPacket, MAX_CHUNKS, MAX_SHELL_TEXT};
     use std::io::ErrorKind;
 
     // One framed item as it appears on the wire: the 8-byte header followed by the payload. The
@@ -224,6 +273,36 @@ mod tests {
         let mut wire = frame(0x04, 0, 0, b"- hello");
         wire[0] = b'H';
         assert_eq!(err(&wire), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn what_the_remote_shell_prints_is_skipped() {
+        let packet = frame(0x04 | 0x08, 0, 0, b"- hello");
+        // the last two are a partial header, and one that differs from a real one in its flags only
+        for text in [&b""[..], b"Welcome\n", b"Please\tPay the\r\n PPPP", b"P", b"P\x05\0\0\0\0\0\x01"] {
+            let mut wire = text.to_vec();
+            wire.extend_from_slice(&packet);
+            assert_eq!(read_first_packet(&mut &wire[..]).unwrap().payload, b"- hello", "{text:?}");
+        }
+        // and the rest of the stream is left where it was, chunks included
+        let mut wire = b"motd\n".to_vec();
+        wire.extend(frame(0, 0, 7, b"pixels"));
+        wire.extend(frame(0x04, 0, 0, b"- draw"));
+        wire.extend(&packet);
+        let mut stream = &wire[..];
+        assert_eq!(read_first_packet(&mut stream).unwrap().chunks.get(&7).unwrap(), b"pixels");
+        assert_eq!(read_packet(&mut stream).unwrap().payload, b"- hello");
+    }
+
+    #[test]
+    fn without_a_packet_the_error_quotes_the_remote_shell() {
+        let message = |wire: &[u8]| read_first_packet(&mut &wire[..]).map(|_| ()).unwrap_err().to_string();
+        assert!(message(b"\x1b[1mWelcome\r\nno license\n").contains("Welcome no license"));
+        // text without end is given up on, rather than read for as long as it lasts
+        assert!(message(&vec![b'y'; MAX_SHELL_TEXT * 2]).contains("yyy"));
+        // nothing at all is a connection that closed, which is reported as such
+        assert_eq!(read_first_packet(&mut &b""[..]).map(|_| ()).unwrap_err().kind(), ErrorKind::UnexpectedEof);
+        assert!(!shell_text(b"a\x1b]0;title\x07b").contains('\x1b'));
     }
 
     #[test]

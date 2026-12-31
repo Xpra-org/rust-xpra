@@ -11,6 +11,8 @@ use std::time::Duration;
 
 use native_tls::{Certificate, TlsConnector, TlsStream};
 
+use super::connection::abort_tcp;
+
 // A single TLS session object is not safe for concurrent use by two threads
 // (see xpra's own `SSLSocketConnection`, which hits the same issue with
 // OpenSSL); this client's reader thread and UI thread (writer) share one
@@ -89,16 +91,23 @@ pub fn connect(stream: TcpStream, hostname: &str, verify: &Verify) -> Result<Sha
 #[derive(Clone)]
 pub struct SharedTlsStream {
     inner: Arc<Mutex<TlsStream<TcpStream>>>,
+    // the same socket, for `abort`: `write_all` can be holding the lock
+    socket: Arc<TcpStream>,
 }
 
 impl SharedTlsStream {
     fn new(stream: TlsStream<TcpStream>) -> io::Result<Self> {
         stream.get_ref().set_nonblocking(true)?;
-        Ok(SharedTlsStream { inner: Arc::new(Mutex::new(stream)) })
+        let socket = Arc::new(stream.get_ref().try_clone()?);
+        Ok(SharedTlsStream { inner: Arc::new(Mutex::new(stream)), socket })
     }
 
     pub fn try_clone(&self) -> io::Result<Self> {
-        Ok(SharedTlsStream { inner: self.inner.clone() })
+        Ok(self.clone())
+    }
+
+    pub fn abort(&self) {
+        abort_tcp(&self.socket);
     }
 
     // writes a whole buffer while holding the lock for the entire operation,

@@ -7,6 +7,7 @@ pub mod dock;
 pub mod draw_decoder;
 pub mod font;
 pub mod keymap;
+pub mod link;
 pub mod mmap;
 pub mod paint;
 pub mod pinentry;

@@ -14,6 +14,7 @@ use base64::Engine;
 use base64::engine::general_purpose;
 use log::{debug, trace};
 
+use super::connection::abort_tcp;
 use super::sha1::sha1;
 use super::tls::SharedTlsStream;
 
@@ -36,6 +37,8 @@ const OPCODE_PONG: u8 = 0xA;
 pub trait CloneableStream: Read + Write + Sized {
     fn try_clone(&self) -> io::Result<Self>;
     fn write_frame(&mut self, data: &[u8]) -> io::Result<()>;
+    // see `Connection::abort`
+    fn abort(&self);
 }
 
 impl CloneableStream for TcpStream {
@@ -46,6 +49,10 @@ impl CloneableStream for TcpStream {
     fn write_frame(&mut self, data: &[u8]) -> io::Result<()> {
         self.write_all(data)
     }
+
+    fn abort(&self) {
+        abort_tcp(self);
+    }
 }
 
 impl CloneableStream for SharedTlsStream {
@@ -55,6 +62,10 @@ impl CloneableStream for SharedTlsStream {
 
     fn write_frame(&mut self, data: &[u8]) -> io::Result<()> {
         SharedTlsStream::write_all(self, data)
+    }
+
+    fn abort(&self) {
+        SharedTlsStream::abort(self)
     }
 }
 
@@ -71,6 +82,10 @@ impl<S: CloneableStream> WebSocketStream<S> {
             read_buf: Vec::new(),
             read_pos: 0,
         })
+    }
+
+    pub fn abort(&self) {
+        self.stream.abort();
     }
 
     fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
@@ -358,6 +373,7 @@ mod tests {
         fn write_frame(&mut self, data: &[u8]) -> io::Result<()> {
             self.write_all(data)
         }
+        fn abort(&self) {}
     }
 
     // a server->client frame, which is never masked

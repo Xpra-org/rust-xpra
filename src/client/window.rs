@@ -15,6 +15,8 @@ use super::scaling;
 pub struct XpraWindow {
     pub wid: u64,
     pub window: Rc<Window>,
+    // the application's own title, without the mark `set_responding` adds
+    title: String,
     pub surface: Surface<OwnedDisplayHandle, Rc<Window>>,
     // In *server* pixels (see client/scaling.rs): what the draw packets address.
     pub framebuffer: Vec<u32>,
@@ -79,6 +81,7 @@ impl XpraWindow {
         XpraWindow {
             wid,
             window,
+            title: String::new(),
             surface,
             framebuffer: vec![0u32; (rw * rh) as usize],
             width: rw,
@@ -105,6 +108,17 @@ impl XpraWindow {
             zero_age_streak: 0,
             track_damage: true,
         }
+    }
+
+    pub fn set_title(&mut self, title: String) {
+        self.window.set_title(&title);
+        self.title = title;
+    }
+
+    // Marks the window while the server does not answer, as Windows does with a program that hangs.
+    pub fn set_responding(&self, responding: bool) {
+        let mark = if responding { "" } else { " (not responding)" };
+        self.window.set_title(&format!("{}{mark}", self.title));
     }
 
     pub fn scale(&self) -> f64 {

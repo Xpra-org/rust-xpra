@@ -25,7 +25,7 @@ There is no server implementation. Plain-text clipboard synchronization is suppo
 server-to-client speaker forwarding on Windows. On Linux and macOS, a server running on the same host sends its pixels
 through shared memory rather than the socket — see [Shared memory transfers](#shared-memory-transfers).
 
-On MS Windows there is a system tray icon with an **Exit** menu entry, and server-forwarded
+On MS Windows there is a system tray icon with a **Disconnect** menu entry, and server-forwarded
 notifications are shown as balloons on it — see [System tray](#system-tray). Elsewhere notifications are only
 written to the client log.
 
@@ -33,7 +33,7 @@ written to the client log.
 why we are leaving (it logs `client has requested disconnection: client interrupted`) before the process exits
 with code 0. `SIGTERM` and `SIGHUP` do the same on Unix, as does closing the console window on MS Windows. A
 second interrupt terminates the process the ordinary way, so a shutdown stuck on a dead connection is still
-interruptible. On Linux and macOS, where there is no tray icon and therefore no **Exit** menu entry, this is the only
+interruptible. On Linux and macOS, where there is no tray icon and therefore no **Disconnect** menu entry, this is the only
 clean way out.
 
 ### Windows speaker forwarding
@@ -76,7 +76,7 @@ notifications are shown as balloons on that tray icon, so they too are Windows-o
 Everything that is not written against a platform API is the same code as on Linux: the connections, the
 clipboard, [shared memory transfers](#shared-memory-transfers) and the `Ctrl-C` shutdown above. What is
 missing is what is implemented against Windows:
-- no system tray icon, and so no **Exit** menu entry (`Ctrl-C` is the way out) and no desktop notifications —
+- no system tray icon, and so no **Disconnect** menu entry (`Ctrl-C` is the way out) and no desktop notifications —
   as on Linux, the client only logs them;
 - no `h264`: that decoder is the operating system's, through Media Foundation, so the server picks among
   `jpeg`/`png`/`webp` — or shared memory, when it runs on the same host;
@@ -131,6 +131,8 @@ cargo build
 ./target/debug/xpra --verify-tls=false ssl://HOST:PORT/    # skip certificate verification
 ./target/debug/xpra --remote-xpra=/opt/xpra/bin/xpra ssh://HOST/10   # remote xpra off PATH
 ./target/debug/xpra "--ssh=ssh '-oProxyCommand=relay %h %p'" ssh://HOST/10   # ssh with its own options
+./target/debug/xpra --reconnect=yes ssh://HOST/10       # connect again when the connection is lost
+./target/debug/xpra --disconnect=ssh://HOST/10          # end the client connected there (MS Windows)
 ./target/debug/xpra --help          # or -h: the same list, plus the environment variables
 ./target/debug/xpra --version       # this client's own version (not the xpra protocol version)
 ```
@@ -195,19 +197,50 @@ over HTTPS reaches a cluster through a WebSocket tunnel. The client still append
 port, the user, the host and the remote command) *after* its words, and since OpenSSH keeps the first value it is
 given for an option, a `-p`, `-l`, `-oPort=` or `-oUser=` in `COMMAND` overrides the target's port and user. `COMMAND` is split into words at whitespace, and single or
 double quotes group words; unlike the python client's `--ssh`, a backslash is an ordinary character, so a Windows
-path needs no escaping. It is also only meaningful for `ssh://`.
+path needs no escaping. It is also only meaningful for `ssh://`. Each option is a word of its own, so only the
+ones with spaces need quotes. On MS Windows, with spaces in the paths too:
+
+```shell
+xpra.exe --ssh="'C:\Program Files\X\ssh.exe' -oBatchMode=yes '-oProxyCommand=\"C:\Program Files\X\relay.exe\" %h %p'" ssh://HOST/10
+```
 
 Authentication must
 not require interactive input on stdin (stdin carries the xpra protocol, not a terminal), so use key-based auth
 via an ssh-agent or a passphrase-less key; host-key confirmation and password prompts still work normally since
-OpenSSH reads those from the controlling terminal, not stdin.
+OpenSSH reads those from the controlling terminal, not stdin. On MS Windows, a client started without a console
+window has nowhere to show such a prompt, so it adds `-oBatchMode=yes` (`-batch` for `plink`) and `ssh` fails
+instead of waiting; an option of the same name in `--ssh`, or `SSH_ASKPASS`, takes precedence.
+
+When `ssh` fails before there is a session, the client exits with status `8` and logs the status `ssh` ended with;
+the reason is in what `ssh` itself writes to stderr. Whatever the remote login scripts print ahead of the session is
+skipped and logged. `ssh`, and the `ProxyCommand` it runs, end with the client - on MS Windows even if that is killed.
+
+### Lost connections
+
+The server has 60 seconds to answer, on any transport, or the client gives up with status `18`. The one exception
+is `ssh` with a terminal to ask on, where it may be waiting for somebody to type a password.
+
+Once the session is up, a server that sends nothing at all for 15 seconds, pings included, has the windows and the
+tray icon marked as *not responding*. After 60 seconds the connection counts as lost (status `1`). A server that
+does not do pings (`--pings=0`, `--minimal`) is not watched like this.
+
+`--reconnect=yes` then connects again with the same arguments, 24 times over about 10 minutes. The windows close, and
+the server sends them again. This is only for connections that are lost: when the server ends the session, or `ssh` gets
+through and finds no session, the client ends as usual. Shared memory transfers are not used again after reconnecting.
 
 ## System tray
 
 On MS Windows the client puts an icon in the notification area for as long as it is connected. Right-clicking it
-opens a menu naming the session (`xpra @ HOST:PORT`) with an **Exit** entry, which is the only way to shut the
-client down from the GUI — closing a window only tells the server to close that window. Exiting this way sends a
-`disconnect` to the server first and exits with status `0`.
+opens a menu naming the session with a **Disconnect** entry, which is the only way to shut the
+client down from the GUI — closing a window only tells the server to close that window. The applications go on
+running on the server. Leaving this way tells the server first and exits with status `0`.
+
+The session goes by the server's `--session-name` if it has one, and by the target otherwise: `Tempest (node7:3)`,
+or `xpra @ ssh://node7/3`. The tooltip and the menu also say when it is *connecting*, *reconnecting* or *not
+responding*, and when there is *no window*.
+
+`xpra.exe --disconnect=TARGET` does the same from a script. It ends every client of this user that was started with
+that target, waits for them to be gone and exits with status `0`, or `7` if there was none.
 
 The icon is `assets/xpra.ico`, embedded into the executable by `build.rs` (which also embeds `exe.manifest`, the
 per-monitor-V2 DPI manifest, so it is the executable's icon in Explorer too). It is implemented directly on

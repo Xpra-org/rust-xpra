@@ -49,6 +49,21 @@ impl Target {
             _ => &self.address,
         }
     }
+
+    // the same session, however each of the two was spelled
+    pub fn is_same(&self, other: &Target) -> bool {
+        self.scheme == other.scheme && self.address == other.address && self.username == other.username
+            && self.path.trim_matches('/') == other.path.trim_matches('/')
+    }
+
+    // where the session is, for people: `node7:3`, the host and its display, for `ssh`.
+    pub fn place(&self) -> String {
+        match self.scheme {
+            Scheme::Ssh if self.path.is_empty() => host_only(&self.address).to_string(),
+            Scheme::Ssh => format!("{}:{}", host_only(&self.address), self.path),
+            _ => self.address.clone(),
+        }
+    }
 }
 
 // `authority` with a port: its own, or the scheme's default. Checked here because the
@@ -153,6 +168,24 @@ pub fn parse_target(target: &str) -> Result<Target, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_target_is_the_same_however_it_is_spelled() {
+        let same = |a: &str, b: &str| parse_target(a).unwrap().is_same(&parse_target(b).unwrap());
+        assert!(same("ssh://user@node7/3", "ssh://user@node7:22/3"));
+        assert!(same("node7:10000", "tcp://node7:10000/"));
+        assert!(!same("ssh://user@node7/3", "ssh://user@node7/4"));
+        assert!(!same("ssh://user@node7/3", "ssh://node7/3"));
+        assert!(!same("ws://node7:80/", "tcp://node7:80/"));
+    }
+
+    #[test]
+    fn the_place_of_an_ssh_session_is_its_host_and_display() {
+        let place = |target: &str| parse_target(target).unwrap().place();
+        assert_eq!(place("ssh://user@node7:2222/3"), "node7:3");
+        assert_eq!(place("ssh://node7"), "node7");
+        assert_eq!(place("tcp://node7:10000/"), "node7:10000");
+    }
 
     #[test]
     fn socket_uri_uses_its_absolute_path_as_the_address() {

@@ -114,6 +114,20 @@ the python client's
 a backslash is an ordinary character, so a Windows path needs no escaping. Using this
 option with any other kind of target is an error.
 .TP
+.B \-\-reconnect=yes
+When the connection is lost, connect again with the same arguments, for about 10
+minutes. This does not apply when the server ends the session, or when
+.B ssh
+gets through and finds no session there. The default is
+.BR no .
+.TP
+.BI \-\-disconnect= TARGET
+Have the client that is running with this
+.I TARGET
+disconnect, and wait for it to end; the applications go on running on the server. The
+exit status is 7 if there is none. MS Windows only: elsewhere, send the client a
+.BR SIGTERM .
+.TP
 .BI \-\-verify\-tls= PATH
 Verify an
 .B ssl://
@@ -386,7 +400,7 @@ same way:
 .B 0
 Normal exit: the server said goodbye, the session was ended from this side
 (an interrupt, or the system tray's
-.B Exit
+.B Disconnect
 entry), or the connection dialog was cancelled.
 .TP
 .B 1
