@@ -164,11 +164,10 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
       interactive stdin (it carries the xpra protocol); host-key/password prompts still work since OpenSSH reads
       those from the controlling terminal, not stdin — ssh's stderr is inherited so such prompts/errors are visible.
       On Windows without a visible console (`can_ask`) nobody would see one, so `-oBatchMode=yes` is added.
-    - `ssh/native.rs` + `ssh/auth.rs` + `ssh/host.rs` (`--features ssh-native`): speaks SSH itself through
+    - `ssh/native.rs` + `ssh/auth.rs` + `ssh/host.rs` + `ssh/proxy.rs` (`--features ssh-native`): speaks SSH itself through
       `russh`, for the hosts where there is no usable `ssh` binary — a corporate workstation where the OpenSSH
       client is absent or blocked by policy. It is **not** a superset of the above: no `ssh_config`, no
-      `ProxyJump`/`ProxyCommand`, no host certificates, no FIDO/PKCS#11 keys, no GSSAPI/Kerberos, and `--ssh` is an
-      error rather than ignored (`split_command`). Off by default, and the
+      `ProxyJump`, no host certificates, no FIDO/PKCS#11 keys, no GSSAPI/Kerberos. Off by default, and the
       default build's dependency graph is unchanged (an optional dependency nothing enables does not appear in
       `cargo tree`, so `docs/dependency-graph.html` stays byte-identical — that is the check that the feature is
       really off). The traps:
@@ -190,6 +189,12 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
         `LOST` (255, OpenSSH's own) when there was none. The status usually comes *after* `ChannelMsg::Eof`, so only
         `Close` ends the session. `kill` drops the whole runtime, and with it the socket and russh's own task;
         dropping the last `SshStream` does the same, which is what ends a session that `--timeout` left behind.
+      - **`--ssh` is only good for a `ProxyCommand`** (`proxy.rs`), in the form SEE passes it for its jump hosts and
+        its web tunnel, `ssh '-oProxyCommand=...'`; anything else in it is an error rather than ignored. SEE looks for
+        `--ssh=` in `--help` before it uses it, so it has to stay listed there. The command is split like `--ssh`
+        itself and run without a shell, with the `%h`s filled in after the split. russh gets its pipes through
+        `connect_stream`. On Windows it is in a job (`net/job.rs`) for the reason the other transport's ssh is, and
+        tokio reads its pipe on a thread: hence `shutdown_background`, as dropping the runtime waits for that read.
       - **stderr has to be logged explicitly.** The exec path inherits ssh's stderr; here the remote command's
         stderr arrives as `ChannelMsg::ExtendedData`, and that is where `no xpra command found` shows up, so
         `step` logs it at warn. Without it a missing remote xpra looks like a session that simply hangs.

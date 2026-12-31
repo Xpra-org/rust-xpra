@@ -36,6 +36,7 @@ use tokio::sync::watch;
 
 use super::auth;
 use super::host::Client;
+use super::proxy::{self, Proxy};
 use super::{remote_command, Settings, SshPrompt};
 
 // The `known_hosts` file to check the server against, for the sessions that should not touch the
@@ -51,10 +52,6 @@ enum Request {
     Write(Vec<u8>, SyncSender<io::Result<()>>),
     // nothing else will be written: the remote command gets the end of its input
     Finish,
-}
-
-pub fn split_command(_command: &str) -> Result<Vec<String>, String> {
-    Err("this build speaks ssh itself (ssh-native), and has no use for an ssh command".to_string())
 }
 
 // `connect` has asked all there was to ask by the time it returns.
@@ -76,6 +73,7 @@ pub fn connect(address: &str, username: Option<&str>, display: &str, settings: &
         port,
         user,
         command: remote_command(display, settings.remote_xpra.as_deref()),
+        proxy: settings.command.as_deref().map(proxy::proxy_command).transpose()?.map(str::to_string),
         known_hosts: known_hosts_path()?,
         prompt: prompt.clone(),
     };
@@ -103,8 +101,9 @@ pub fn connect(address: &str, username: Option<&str>, display: &str, settings: &
                 _ = killed.changed() => LOST,
             }
         });
-        // russh's own task goes with the runtime, and the socket with that task
-        drop(runtime);
+        // russh's own task goes with the runtime, and the socket with that task. Not a `drop`, which
+        // would wait for a read from the ProxyCommand to end: on MS Windows those take a thread.
+        runtime.shutdown_background();
         ended.set(exit_status(code));
     }).map_err(|e| format!("cannot start the ssh thread: {e}"))?;
 
@@ -123,6 +122,8 @@ struct Params {
     port: u16,
     user: String,
     command: String,
+    // the ProxyCommand to connect through
+    proxy: Option<String>,
     known_hosts: PathBuf,
     prompt: SshPrompt,
 }
@@ -132,8 +133,9 @@ async fn session(params: Params, ready: SyncSender<Result<(), String>>,
                  out_rx: UnboundedReceiver<Request>, in_tx: Sender<Vec<u8>>) -> u32 {
     match open(params, &in_tx).await {
         // russh closes the connection as soon as nothing can send on it any more, which would be when
-        // `finish` has let go of the writer: `_handle` keeps it up until the remote command has ended.
-        Ok((_handle, reader, writer)) => {
+        // `finish` has let go of the writer: `_up` keeps it, and the ProxyCommand that it goes through,
+        // until the remote command has ended.
+        Ok((_up, reader, writer)) => {
             let _ = ready.send(Ok(()));
             pump(reader, writer, out_rx, in_tx).await
         }
@@ -145,7 +147,7 @@ async fn session(params: Params, ready: SyncSender<Result<(), String>>,
 }
 
 async fn open(params: Params, in_tx: &Sender<Vec<u8>>)
-              -> Result<(Handle<Client>, ChannelReadHalf, ChannelWriteHalf<Msg>), String> {
+              -> Result<((Handle<Client>, Option<Proxy>), ChannelReadHalf, ChannelWriteHalf<Msg>), String> {
     let mut config = client::Config::default();
     // an xpra session nobody is touching is legitimately silent for hours
     config.inactivity_timeout = None;
@@ -159,8 +161,19 @@ async fn open(params: Params, in_tx: &Sender<Vec<u8>>)
         known_hosts: params.known_hosts,
         prompt: params.prompt.clone(),
     };
-    let mut handle = client::connect(Arc::new(config), params.address.as_str(), client).await
-        .map_err(|e| format!("{e}"))?;
+    let config = Arc::new(config);
+    let (mut handle, proxy) = match &params.proxy {
+        None => {
+            let handle = client::connect(config, params.address.as_str(), client).await.map_err(|e| e.to_string())?;
+            (handle, None)
+        }
+        Some(command) => {
+            let (proxy, stream) = proxy::start(command, &params.host, params.port, &params.user)?;
+            let handle = client::connect_stream(config, stream, client).await
+                .map_err(|e| format!("{e}, through the ProxyCommand {command:?}"))?;
+            (handle, Some(proxy))
+        }
+    };
     auth::authenticate(&mut handle, &params.user, &params.prompt).await?;
 
     let channel: Channel<Msg> = handle.channel_open_session().await
@@ -175,7 +188,7 @@ async fn open(params: Params, in_tx: &Sender<Vec<u8>>)
     loop {
         match reader.wait().await {
             Some(msg) => match step(msg, Some(in_tx)) {
-                Step::Started => return Ok((handle, reader, writer)),
+                Step::Started => return Ok(((handle, proxy), reader, writer)),
                 Step::Refused => return Err("the remote host refused to run the xpra proxy \
                                              command".to_string()),
                 Step::Eof | Step::Done => return Err("the ssh channel closed before the remote xpra \
@@ -577,10 +590,5 @@ mod tests {
         stream.finish();
         assert!(matches!(out_rx.try_recv(), Ok(Request::Finish)));
         assert!(killed.has_changed().unwrap());
-    }
-
-    #[test]
-    fn there_is_no_ssh_command_to_choose() {
-        assert!(split_command("ssh -v").unwrap_err().contains("ssh-native"));
     }
 }

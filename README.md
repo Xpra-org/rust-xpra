@@ -250,9 +250,12 @@ library in it at all, and its dependency graph is unchanged. Nothing outside `sr
 
 It is not a superset of the subprocess transport, because everything that came free with OpenSSH has to be
 reimplemented: `~/.ssh/config` is **not** read (host, port and user come from the target URI only), and there is
-no `ProxyJump`/`ProxyCommand`, no host certificate, no FIDO or PKCS#11 key and no GSSAPI/Kerberos. As there is no
-command to run, `--ssh` is an error. What it does support:
+no `ProxyJump`, no host certificate, no FIDO or PKCS#11 key and no GSSAPI/Kerberos. What it does support:
 
+* **A `ProxyCommand`**, for a jump host or a relay, given as for the other transport:
+  `--ssh="ssh '-oProxyCommand=relay %h %p'"`. The program is run directly, without a shell, with `%h`, `%p`, `%r` and
+  `%%` filled in, and its input and output are the connection. As no `ssh` is run for the session itself, any other
+  option in `--ssh` is an error.
 * **Authentication**, tried in OpenSSH's order and skipping whatever the server does not offer: the ssh-agent
   (`$SSH_AUTH_SOCK`, or the `\\.\pipe\openssh-ssh-agent` named pipe on Windows), then `~/.ssh/id_ed25519`,
   `id_ecdsa` and `id_rsa` (or the one key `XPRA_SSH_KEY` names), then keyboard-interactive, then a password.

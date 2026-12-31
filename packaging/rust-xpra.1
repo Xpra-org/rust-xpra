@@ -206,9 +206,12 @@ binary and no subprocess, for hosts where none is available. That build reads no
 .BR ssh_config (5):
 the host, port and user come from the target only, and there is no
 .BR ProxyJump ,
-host certificate or GSSAPI support, and
+host certificate or GSSAPI support, and the one thing that
 .B \-\-ssh
-is an error. It authenticates with the
+can give it is a
+.BR ProxyCommand ,
+as in \fB\-\-ssh="ssh \(aq\-oProxyCommand=relay %h %p\(aq"\fR, which it runs without a shell.
+It authenticates with the
 .BR ssh\-agent (1),
 then the keys under
 .IR ~/.ssh ,

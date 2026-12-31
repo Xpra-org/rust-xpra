@@ -9,8 +9,8 @@
 // - `native.rs` (`--features ssh-native`) speaks SSH itself, through russh.
 //   It exists for the hosts where there is no usable `ssh` binary at all -
 //   corporate workstations where the OpenSSH client is not installed or is
-//   blocked by policy - and it is *not* a superset: none of the ssh_config
-//   machinery above comes with it.
+//   blocked by policy - and it is *not* a superset: of the ssh_config
+//   machinery above, only a ProxyCommand comes with it.
 //
 // Which one is compiled is a build-time choice, so both expose the same
 // functions and the same `SshStream` type, down to the exit status it ends
@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 #[cfg(not(feature = "ssh-native"))]
 mod exec;
 #[cfg(not(feature = "ssh-native"))]
-pub use exec::{can_ask, connect, split_command, SshStream};
+pub use exec::{can_ask, connect, SshStream};
 
 #[cfg(feature = "ssh-native")]
 mod auth;
@@ -43,14 +43,16 @@ mod host;
 #[cfg(feature = "ssh-native")]
 mod native;
 #[cfg(feature = "ssh-native")]
-pub use native::{can_ask, connect, split_command, SshStream};
+mod proxy;
+#[cfg(feature = "ssh-native")]
+pub use native::{can_ask, connect, SshStream};
 
 // How to run the ssh side of an `ssh://` connection: both options only mean
 // something there, so they travel together.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
     // `--ssh`, already split into words: the program and its own options. `None` runs `ssh`.
-    // Always `None` with `ssh-native`, which runs no program (see its `split_command`).
+    // With `ssh-native`, which runs none, it is only there for its ProxyCommand (see `proxy.rs`).
     pub command: Option<Vec<String>>,
     // `--remote-xpra`: the xpra to run on the remote host instead of the one on its PATH.
     pub remote_xpra: Option<String>,
@@ -60,6 +62,55 @@ impl Settings {
     pub fn is_set(&self) -> bool {
         self.command.is_some() || self.remote_xpra.is_some()
     }
+}
+
+// `--ssh`'s value, as words, or why this build cannot do what it asks for.
+pub fn split_command(s: &str) -> Result<Vec<String>, String> {
+    let words = split(s)?;
+    #[cfg(feature = "ssh-native")]
+    proxy::proxy_command(&words)?;
+    Ok(words)
+}
+
+// Splits `--ssh`'s value into words. Whitespace separates them, and `'...'` or `"..."`
+// group text, also in the middle of a word (`-oX='a b'` is `-oX=a b`). Unlike the python
+// client's `shlex`, a backslash is just a character: on MS Windows `C:\Program Files\...`
+// has to arrive intact, and nothing here needs escaping.
+fn split(s: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    for c in s.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => word.push(c),
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                in_word = true;
+            }
+            None if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            None => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if let Some(q) = quote {
+        return Err(format!("unterminated {q} quote in {s:?}"));
+    }
+    if in_word {
+        words.push(word);
+    }
+    if words.is_empty() {
+        return Err("no command given".to_string());
+    }
+    Ok(words)
 }
 
 type Secret = dyn Fn(&str) -> Option<String> + Send + Sync;
@@ -147,6 +198,48 @@ pub(crate) fn shell_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn words(s: &str) -> Vec<String> {
+        split(s).unwrap()
+    }
+
+    #[test]
+    fn a_command_splits_on_whitespace() {
+        assert_eq!(words("ssh -v"), ["ssh", "-v"]);
+        assert_eq!(words("  ssh \t -v  "), ["ssh", "-v"]);
+    }
+
+    // what SEE passes over its web tunnel: the ProxyCommand is one argument, spaces and all
+    #[test]
+    fn quotes_keep_a_proxy_command_in_one_word() {
+        assert_eq!(words("ssh '-oProxyCommand=see.exe connect %h %p --url wss://t/tunnel'"),
+                   ["ssh", "-oProxyCommand=see.exe connect %h %p --url wss://t/tunnel"]);
+        assert_eq!(words("ssh \"-oProxyCommand=a b\""), ["ssh", "-oProxyCommand=a b"]);
+    }
+
+    #[test]
+    fn a_quote_can_start_inside_a_word() {
+        assert_eq!(words(r#"ssh -oProxyCommand="C:\x y\see.exe" connect"#),
+                   ["ssh", r"-oProxyCommand=C:\x y\see.exe", "connect"]);
+        // and the other kind of quote is just a character inside one
+        assert_eq!(words("ssh '-oX=\"a b\"'"), ["ssh", "-oX=\"a b\""]);
+        assert_eq!(words("''"), [""]);
+    }
+
+    #[test]
+    fn backslashes_are_not_escapes() {
+        assert_eq!(words(r#""C:\Program Files\OpenSSH\ssh.exe" -oBatchMode=yes"#),
+                   [r"C:\Program Files\OpenSSH\ssh.exe", "-oBatchMode=yes"]);
+        assert_eq!(words(r"C:\ssh\ssh.exe"), [r"C:\ssh\ssh.exe"]);
+    }
+
+    #[test]
+    fn an_unterminated_quote_or_nothing_at_all_is_an_error() {
+        assert!(split("ssh 'unterminated").is_err());
+        assert!(split("ssh \"-oX=a").is_err());
+        assert!(split("").is_err());
+        assert!(split("   ").is_err());
+    }
 
     #[test]
     fn the_proxy_runs_the_name_on_path_by_default() {

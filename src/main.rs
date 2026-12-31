@@ -125,7 +125,8 @@ Environment:
   NO_COLOR          never colour the log output
 
 Environment, ssh:// only, and only in a build with the native ssh transport
-(--features ssh-native, which needs no 'ssh' binary and takes no --ssh):
+(--features ssh-native, which needs no 'ssh' binary and takes nothing but a
+ProxyCommand in --ssh: --ssh=\"ssh '-oProxyCommand=COMMAND'\"):
   XPRA_SSH_PASSWORD the ssh password or key passphrase, used without prompting
   XPRA_SSH_KEY      the private key to authenticate with, instead of the ones
                     under ~/.ssh
@@ -910,7 +911,6 @@ mod tests {
     }
 
     // what SEE passes over its web tunnel, as the client receives it
-    #[cfg(not(feature = "ssh-native"))]
     #[test]
     fn the_ssh_command_is_taken_from_the_command_line_and_split() {
         let options = parse(&["--ssh=ssh '-oProxyCommand=see.exe connect %h %p --url wss://t/tunnel'",
@@ -928,10 +928,10 @@ mod tests {
         assert!(parse(&["--ssh_command=ssh"]).is_err());
     }
 
-    // it would otherwise be ignored, along with the ProxyCommand that is the way to the server
+    // it would otherwise be ignored
     #[cfg(feature = "ssh-native")]
     #[test]
-    fn the_ssh_command_is_rejected_by_a_build_that_runs_none() {
+    fn an_option_for_ssh_is_rejected_by_a_build_that_runs_none() {
         let error = parse(&["--ssh=ssh -v", "ssh://node/2"]).err().unwrap();
         assert!(error.starts_with("--ssh: this build"), "{error}");
     }

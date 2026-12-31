@@ -27,6 +27,8 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 
 #[cfg(windows)]
 use crate::net::job::Job;
@@ -64,7 +66,7 @@ pub fn connect(address: &str, username: Option<&str>, display: &str, settings: &
     let stdout = child.stdout.take().expect("ssh stdout was piped");
 
     #[cfg(windows)]
-    let job = Job::new(&child)
+    let job = Job::new(child.as_raw_handle())
         .inspect_err(|e| log::warn!("ssh may outlive this client: {e}"))
         .ok()
         .map(Arc::new);
@@ -97,91 +99,12 @@ fn is_plink(program: &str) -> bool {
     name == "plink" || name == "plink.exe"
 }
 
-// Splits `--ssh`'s value into words. Whitespace separates them, and `'...'` or `"..."`
-// group text, also in the middle of a word (`-oX='a b'` is `-oX=a b`). Unlike the python
-// client's `shlex`, a backslash is just a character: on MS Windows `C:\Program Files\...`
-// has to arrive intact, and nothing here needs escaping.
-pub fn split_command(s: &str) -> Result<Vec<String>, String> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut in_word = false;
-    let mut quote: Option<char> = None;
-    for c in s.chars() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => word.push(c),
-            None if c == '\'' || c == '"' => {
-                quote = Some(c);
-                in_word = true;
-            }
-            None if c.is_whitespace() => {
-                if in_word {
-                    words.push(std::mem::take(&mut word));
-                    in_word = false;
-                }
-            }
-            None => {
-                word.push(c);
-                in_word = true;
-            }
-        }
-    }
-    if let Some(q) = quote {
-        return Err(format!("unterminated {q} quote in {s:?}"));
-    }
-    if in_word {
-        words.push(word);
-    }
-    if words.is_empty() {
-        return Err("no command given".to_string());
-    }
-    Ok(words)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn split(s: &str) -> Vec<String> {
-        split_command(s).unwrap()
-    }
-
-    #[test]
-    fn a_command_splits_on_whitespace() {
-        assert_eq!(split("ssh -v"), ["ssh", "-v"]);
-        assert_eq!(split("  ssh \t -v  "), ["ssh", "-v"]);
-    }
-
-    // what SEE passes over its web tunnel: the ProxyCommand is one argument, spaces and all
-    #[test]
-    fn quotes_keep_a_proxy_command_in_one_word() {
-        assert_eq!(split("ssh '-oProxyCommand=see.exe connect %h %p --url wss://t/tunnel'"),
-                   ["ssh", "-oProxyCommand=see.exe connect %h %p --url wss://t/tunnel"]);
-        assert_eq!(split("ssh \"-oProxyCommand=a b\""), ["ssh", "-oProxyCommand=a b"]);
-    }
-
-    #[test]
-    fn a_quote_can_start_inside_a_word() {
-        assert_eq!(split(r#"ssh -oProxyCommand="C:\x y\see.exe" connect"#),
-                   ["ssh", r"-oProxyCommand=C:\x y\see.exe", "connect"]);
-        // and the other kind of quote is just a character inside one
-        assert_eq!(split("ssh '-oX=\"a b\"'"), ["ssh", "-oX=\"a b\""]);
-        assert_eq!(split("''"), [""]);
-    }
-
-    #[test]
-    fn backslashes_are_not_escapes() {
-        assert_eq!(split(r#""C:\Program Files\OpenSSH\ssh.exe" -oBatchMode=yes"#),
-                   [r"C:\Program Files\OpenSSH\ssh.exe", "-oBatchMode=yes"]);
-        assert_eq!(split(r"C:\ssh\ssh.exe"), [r"C:\ssh\ssh.exe"]);
-    }
-
-    #[test]
-    fn an_unterminated_quote_or_nothing_at_all_is_an_error() {
-        assert!(split_command("ssh 'unterminated").is_err());
-        assert!(split_command("ssh \"-oX=a").is_err());
-        assert!(split_command("").is_err());
-        assert!(split_command("   ").is_err());
+        super::super::split(s).unwrap()
     }
 
     #[test]
