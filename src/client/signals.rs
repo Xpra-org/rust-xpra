@@ -1,5 +1,5 @@
 // Graceful shutdown on an interrupt: Ctrl-C (and, on Unix, `SIGTERM`/`SIGHUP`) should end the
-// session the way the tray's "Exit" item does - telling the server why we are leaving - rather
+// session the way the tray's "Disconnect" item does - telling the server why we are leaving - rather
 // than killing the process from under a live connection. On Linux, where there is no tray at all
 // (see client/tray.rs), this is the *only* clean way out.
 //

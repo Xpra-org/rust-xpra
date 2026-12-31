@@ -13,7 +13,7 @@ store, with `--ssl-insecure` to opt out; there is still no way to trust a privat
 authentication *is* supported (the `hmac+sha256` challenge digest only — see the `challenge` flow below and
 `README.md`). See `README.md` for known Linux/Wayland limitations (window positioning, override-redirect, NumLock
 — all downstream of Wayland not letting clients query/set absolute desktop position or create truly unmanaged
-windows). MS Windows has a system tray icon with an `Exit` menu entry, which doubles as the notification
+windows). MS Windows has a system tray icon with a `Disconnect` menu entry, which doubles as the notification
 backend (server notifications become tray balloons — `src/client/tray.rs`); Linux has no tray
 (StatusNotifierItem would need D-Bus, the XEmbed tray is X11-only) and therefore only logs notifications.
 
@@ -551,7 +551,7 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
       terminated regardless of the answer, so there the goodbye is a race rather than a guarantee. No new
       crate or feature: `Win32_System_Console` is already enabled for the logger's ANSI setup.
   - `tray.rs` (Windows-only, `#[cfg(windows)]`): the notification-area icon, its right-click menu (a greyed
-    header naming the session, a separator, `Exit`) and the balloon notifications it raises. Hand-rolled on
+    header naming the session, a separator, `Disconnect`) and the balloon notifications it raises. Hand-rolled on
     `Shell_NotifyIconW` via the `windows` crate
     Media Foundation already pulls in — no new crate, just the `Win32_UI_Shell`/`Win32_UI_WindowsAndMessaging`/
     `Win32_System_LibraryLoader`/`Win32_Graphics_Gdi` features (that last one only because `WNDCLASSW` and
@@ -561,7 +561,7 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     (`0` = any window of the calling thread; dispatch goes to *that window's* class wndproc, ours not winit's),
     waiting in `MsgWaitForMultipleObjectsEx(.., QS_ALLINPUT, ..)`, which wakes on the shell's posted callback.
     So `Tray::new` is called from `XpraClient::resumed` on the UI thread and winit pumps it for free. The wndproc
-    can't reach the `ActiveEventLoop` that `quit` needs, so `Exit` posts a synthesized client-side `tray-exit`
+    can't reach the `ActiveEventLoop` that `quit` needs, so `Disconnect` posts a synthesized client-side `tray-exit`
     packet through the `EventLoopProxy` — same pattern as `send-ping`/`draw-decoded`. The wndproc must never call
     `PostQuitMessage`: it shares winit's message queue.
     (2) the window is a never-shown *top-level* window, **not** `HWND_MESSAGE` — message-only windows don't
@@ -569,6 +569,7 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     `TrackPopupMenu` runs a nested modal loop, so the session stops repainting while the menu is open; that is
     normal for a native app, not a bug. Cleanup is `impl Drop` (`NIM_DELETE` + `DestroyWindow`), which runs
     because `main::run` holds the `XpraClient` in a local and drops it on return, on the UI thread.
+    The label (tooltip and menu) is `label(session_name, target, status)`, set by `XpraClient::update_tray`.
     **Notifications** ride on the same icon and are therefore Windows-only: `show_notification` /
     `close_notification` are `Shell_NotifyIconW(NIM_MODIFY, ..)` with `NIF_INFO` set on a *copy* of the stored
     `NOTIFYICONDATAW` (the stored one keeps the `NIF_ICON|NIF_MESSAGE|NIF_TIP` flags the `TaskbarCreated`
@@ -723,7 +724,7 @@ of which exists on the wire — and send it to the UI thread through the usual `
 reason and exits. The decode thread just breaks out of its loop when its `mpsc` channel closes (UI thread gone) —
 a killed server used to abort here with `RecvError`.
 
-A shutdown we *chose* — the Windows tray's `Exit` item, or an interrupt caught by `client/signals.rs` — goes
+A shutdown we *chose* — the Windows tray's `Disconnect` item, or an interrupt caught by `client/signals.rs` — goes
 through `disconnect_and_quit`, which tells the server why (`["connection-close", reason]`, the packet formerly
 known as `disconnect`) and exits with `Ok`. The packet has to be written **before** `quit`, which sets
 `exit_code` and thereby turns `write_json` into a no-op. Nothing has to flush it: writes are synchronous

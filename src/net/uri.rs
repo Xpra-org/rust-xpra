@@ -104,6 +104,17 @@ pub fn parse_target(target: &str) -> Result<Target, String> {
     Ok(Target { scheme, address, path, username })
 }
 
+impl Target {
+    // where the session is, for people: `node7:3`, the host and its display, for `ssh`.
+    pub fn place(&self) -> String {
+        match self.scheme {
+            Scheme::Ssh if self.path.is_empty() => host_only(&self.address).to_string(),
+            Scheme::Ssh => format!("{}:{}", host_only(&self.address), self.path),
+            _ => self.address.clone(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +130,14 @@ mod tests {
                 username: None,
             }
         );
+    }
+
+    #[test]
+    fn the_place_of_an_ssh_session_is_its_host_and_display() {
+        let place = |target: &str| parse_target(target).unwrap().place();
+        assert_eq!(place("ssh://user@node7:2222/3"), "node7:3");
+        assert_eq!(place("ssh://node7"), "node7");
+        assert_eq!(place("tcp://node7:10000/"), "node7:10000");
     }
 
     #[test]

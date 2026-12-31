@@ -25,7 +25,7 @@ There is no server implementation. Plain-text clipboard synchronization is suppo
 server-to-client speaker forwarding on Windows. On Linux and macOS, a server running on the same host sends its pixels
 through shared memory rather than the socket — see [Shared memory transfers](#shared-memory-transfers).
 
-On MS Windows there is a system tray icon with an **Exit** menu entry, and server-forwarded
+On MS Windows there is a system tray icon with a **Disconnect** menu entry, and server-forwarded
 notifications are shown as balloons on it — see [System tray](#system-tray). Elsewhere notifications are only
 written to the client log.
 
@@ -33,7 +33,7 @@ written to the client log.
 why we are leaving (it logs `client has requested disconnection: client interrupted`) before the process exits
 with code 0. `SIGTERM` and `SIGHUP` do the same on Unix, as does closing the console window on MS Windows. A
 second interrupt terminates the process the ordinary way, so a shutdown stuck on a dead connection is still
-interruptible. On Linux and macOS, where there is no tray icon and therefore no **Exit** menu entry, this is the only
+interruptible. On Linux and macOS, where there is no tray icon and therefore no **Disconnect** menu entry, this is the only
 clean way out.
 
 ### Windows speaker forwarding
@@ -76,7 +76,7 @@ notifications are shown as balloons on that tray icon, so they too are Windows-o
 Everything that is not written against a platform API is the same code as on Linux: the connections, the
 clipboard, [shared memory transfers](#shared-memory-transfers) and the `Ctrl-C` shutdown above. What is
 missing is what is implemented against Windows:
-- no system tray icon, and so no **Exit** menu entry (`Ctrl-C` is the way out) and no desktop notifications —
+- no system tray icon, and so no **Disconnect** menu entry (`Ctrl-C` is the way out) and no desktop notifications —
   as on Linux, the client only logs them;
 - no `h264`: that decoder is the operating system's, through Media Foundation, so the server picks among
   `jpeg`/`png`/`webp` — or shared memory, when it runs on the same host;
@@ -203,9 +203,12 @@ OpenSSH reads those from the controlling terminal, not stdin.
 ## System tray
 
 On MS Windows the client puts an icon in the notification area for as long as it is connected. Right-clicking it
-opens a menu naming the session (`xpra @ HOST:PORT`) with an **Exit** entry, which is the only way to shut the
-client down from the GUI — closing a window only tells the server to close that window. Exiting this way sends a
-`disconnect` to the server first and exits with status `0`.
+opens a menu naming the session with a **Disconnect** entry, which is the only way to shut the
+client down from the GUI — closing a window only tells the server to close that window. The applications go on
+running on the server. Leaving this way tells the server first and exits with status `0`.
+
+The session goes by the server's `--session-name` if it has one, and by the target otherwise: `Tempest (node7:3)`,
+or `xpra @ ssh://node7/3`. The tooltip and the menu also say when it is *connecting*, and when there is *no window*.
 
 The icon is `assets/xpra.ico`, embedded into the executable by `build.rs` (which also embeds `exe.manifest`, the
 per-monitor-V2 DPI manifest, so it is the executable's icon in Explorer too). It is implemented directly on

@@ -512,6 +512,9 @@ pub struct XpraClient {
     // write): it holds the code we'll exit the process with, and stops us from writing to (and
     // complaining about) a dead connection while the event loop winds down.
     pub exit_code: Option<ExitCode>,
+    // the server's `--session-name`, if it has one: the tray icon is known by it
+    #[cfg_attr(not(windows), allow(dead_code))]
+    session_name: String,
     // shared with the global logger (see remote_logging.rs): we drop our `EventLoopProxy` into it
     // once the server's hello confirms it accepts client logs, which switches on forwarding of
     // info-and-above records to the server as `logging` packets. Empty otherwise.
@@ -541,7 +544,7 @@ pub struct XpraClient {
     // the server's reply; the decode thread holds the other `Arc`. `None` when mmap is switched
     // off, unsupported, or could not be set up.
     pub mmap: Option<Arc<MmapArea>>,
-    // the Windows notification-area icon and its "Exit" menu (see tray.rs), created in `resumed`
+    // the Windows notification-area icon and its "Disconnect" menu (see tray.rs), created in `resumed`
     // and removed when this client is dropped. `None` if the tray could not be created, which is
     // not fatal - the client just has no tray.
     #[cfg(windows)]
@@ -788,6 +791,7 @@ impl XpraClient {
             x11_hints: std::cell::OnceCell::new(),
             pending_challenge: None,
             exit_code: None,
+            session_name: String::new(),
             log_sink,
             clipboard: None,
             clipboard_enabled: false,
@@ -809,7 +813,7 @@ impl XpraClient {
         }
     }
 
-    // Leave the session for a local reason (the tray's "Exit" item, an interrupt): tell the
+    // Leave the session for a local reason (the tray's "Disconnect" item, an interrupt): tell the
     // server why - the way xpra's own client does, `disconnect` having become `connection-close` -
     // and then stop. The packet has to go out *before* quit(), which sets exit_code and thereby
     // turns write_json into a no-op.
@@ -1566,9 +1570,6 @@ impl XpraClient {
             "encoding-set" | "encodings" => self.process_encoding_set(&p),
             "startup-complete" => {
                 info!("startup complete!");
-                // every window the session already had has been sent by now: an empty one
-                // leaves nothing for a Dock icon to show
-                self.update_dock();
                 // the session is up: start pinging the server so it can track our latency -
                 // but only if it advertised the ping subsystem (see process_hello).
                 if !self.startup_complete {
@@ -1579,6 +1580,9 @@ impl XpraClient {
                         debug!("not sending pings: the server does not want them");
                     }
                 }
+                // every window the session already had has been sent by now: an empty one
+                // leaves nothing for a Dock icon to show
+                self.update_dock();
             }
             // `window-create` is what xpra 6.5 renamed `new-window` to; the fields are
             // unchanged. It also *replaces* `new-override-redirect`, which a server running with
@@ -1685,7 +1689,7 @@ impl XpraClient {
             "clipboard-contents-none" => debug!("clipboard-contents-none"),
             "clipboard-pending-requests" => {} // server-side request count; nothing to render
             "clipboard-changed" => self.process_clipboard_changed(&p),
-            // ["tray-exit"]: the "Exit" item of the Windows system tray menu (see tray.rs). A
+            // ["tray-exit"]: the "Disconnect" item of the Windows system tray menu (see tray.rs). A
             // client-side packet type like "send-ping": the tray's window procedure runs on the UI
             // thread but has no `ActiveEventLoop`, so it posts this and the quit happens here.
             "tray-exit" => {
@@ -1948,6 +1952,12 @@ impl XpraClient {
                 if let Yaml::String(version_str) = version {
                     info!("server version {:?}", version_str);
                     self.server_version = version_str.to_string();
+                }
+                let session_name = yaml_hash_str(hello, "session_name".to_string());
+                if !session_name.is_empty() {
+                    info!("session name: {session_name:?}");
+                    self.session_name = session_name;
+                    self.update_tray();
                 }
                 // The server advertises the ping subsystem's own ping interval as `ping` (xpra
                 // server/subsystem/ping.py get_caps) - 0 when it was started with `--pings=0`,
@@ -2954,8 +2964,27 @@ impl XpraClient {
         self.update_dock();
     }
 
+    // Has the tray icon say which session it is for, and how that one is doing.
+    #[cfg(windows)]
+    fn update_tray(&mut self) {
+        let status = if !self.startup_complete {
+            "connecting"
+        } else if self.windows.is_empty() {
+            "no window"
+        } else {
+            ""
+        };
+        if let Some(tray) = &mut self.tray {
+            tray.set_label(&tray::label(&self.session_name, &self.target, status));
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn update_tray(&mut self) {}
+
     // Shows the Dock icon while there is a window to bring forward (see client/dock.rs).
     fn update_dock(&mut self) {
+        self.update_tray();
         let visible = !self.windows.is_empty() || self.auth_dialog.is_some();
         if self.dock_visible != Some(visible) {
             debug!("dock icon {}", if visible { "shown" } else { "hidden" });
@@ -3343,6 +3372,7 @@ impl ApplicationHandler<Packet> for XpraClient {
                 Err(e) => warn!("system tray unavailable: {}", e),
             }
         }
+        self.update_tray();
         if !self.hello_sent {
             // measured here because this is the first callback that hands us an `ActiveEventLoop`,
             // which is what winit enumerates monitors through. Kept on `self` so the second hello

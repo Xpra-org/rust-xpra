@@ -229,7 +229,7 @@ fn run(log_sink: LogSink) -> ExitCode {
     let mmap = MmapArea::create().map(Arc::new);
     XpraClient::start_draw_decode_loop(proxy.clone(), decode_rx, mmap.clone());
 
-    // Ctrl-C (and SIGTERM/SIGHUP on Unix) ends the session the way the tray's "Exit" item
+    // Ctrl-C (and SIGTERM/SIGHUP on Unix) ends the session the way the tray's "Disconnect" item
     // does, rather than killing the process under a live connection - see client/signals.rs.
     signals::install(proxy.clone());
 
