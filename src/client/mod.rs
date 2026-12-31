@@ -4,6 +4,7 @@ pub mod audio;
 pub mod client;
 pub mod clipboard;
 pub mod connect_dialog;
+pub mod cursor;
 pub mod dock;
 pub mod draw_decoder;
 pub mod field;

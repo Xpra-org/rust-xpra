@@ -27,7 +27,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::monitor::MonitorHandle;
 use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::window::{
-    CursorGrabMode, CursorIcon, CustomCursor, Fullscreen, Icon, ResizeDirection, Window,
+    Cursor, CursorGrabMode, CursorIcon, CustomCursor, Fullscreen, Icon, ResizeDirection, Window,
     UserAttentionType, WindowId, WindowLevel,
 };
 
@@ -51,6 +51,7 @@ use super::audio::{
     AUDIO_CAPABILITIES_PACKET, CODEC,
 };
 use super::clipboard::start_clipboard_loop;
+use super::cursor;
 use super::draw_decoder;
 use super::keymap;
 use super::link::{self, Counted, Limits, Link, Pulse, Silence};
@@ -470,7 +471,7 @@ pub struct XpraClient {
     // the current pointer cursor (xpra sends one cursor for the whole session, not per-window);
     // kept so it can be applied to windows created after the last "cursor" packet. `None` = the
     // platform default cursor.
-    pub current_cursor: Option<CustomCursor>,
+    pub current_cursor: Option<Cursor>,
     // the local monitors and the total size of the display area they span (in physical pixels),
     // both sent to the server in `hello` - see `local_monitors` / `total_display_size` and
     // `send_hello`. Filled in from `resumed`, which is the first callback that hands us an
@@ -2981,6 +2982,10 @@ impl XpraClient {
             self.process_cursor_default();
             return;
         }
+        if let Some(icon) = packet.main.get(8).and_then(Yaml::as_str).and_then(cursor::icon) {
+            self.set_cursor(icon.into());
+            return;
+        }
         if encoding != "png" {
             debug!("ignoring cursor with unsupported encoding {:?}", encoding);
             return;
@@ -2996,9 +3001,10 @@ impl XpraClient {
             }
         };
         // the server drew it for its own pixels: scale it with the windows it points at
-        let (w, h, rgba, xhot, yhot) = if self.scale != 1.0 {
-            let (sw, sh, scaled) = scaling::scale_rgba(w, h, &rgba, self.scale);
-            (sw, sh, scaled, (xhot as f64 * self.scale) as u32, (yhot as f64 * self.scale) as u32)
+        let scale = cursor::pointer_size().map_or(self.scale, |size| cursor::image_scale(w, h, self.scale, size));
+        let (w, h, rgba, xhot, yhot) = if scale != 1.0 {
+            let (sw, sh, scaled) = scaling::scale_rgba(w, h, &rgba, scale);
+            (sw, sh, scaled, (xhot as f64 * scale) as u32, (yhot as f64 * scale) as u32)
         } else {
             (w, h, rgba, xhot, yhot)
         };
@@ -3013,7 +3019,10 @@ impl XpraClient {
                 return;
             }
         };
-        let cursor = event_loop.create_custom_cursor(source);
+        self.set_cursor(event_loop.create_custom_cursor(source).into());
+    }
+
+    fn set_cursor(&mut self, cursor: Cursor) {
         for window in self.windows.values() {
             window.window.set_cursor(cursor.clone());
         }
