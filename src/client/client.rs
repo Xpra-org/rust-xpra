@@ -857,6 +857,9 @@ impl XpraClient {
             // read server-side as hello["encoding"]["window-icon"]; without it the server
             // sends no "window-icon" packets at all (it only ships icons as png).
             "window-icon": ["png"],
+            // milliseconds: once a window stops changing, the server replaces its last lossy picture
+            // with a lossless one, and never does if we leave this out (xpra server/source/encoding.py).
+            "auto_refresh_delay": 150,
         });
         #[cfg(windows)]
         {
