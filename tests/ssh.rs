@@ -108,6 +108,27 @@ fn a_session_runs_over_the_native_ssh_transport() {
         assert!(stream.is_remote_failure(status));
     }
 
+    // through a jump host, which is this same server: the host key is still checked, and the data
+    // still gets there before the ProxyCommand is ended
+    let through = |proxy: String| {
+        let command = Some(vec!["ssh".to_string(), format!("-oProxyCommand={proxy}")]);
+        let settings = Settings { command, remote_xpra: Some(stub.clone()) };
+        ssh::connect(&format!("127.0.0.1:{port}"), Some(&user), "save", &settings, &prompt)
+    };
+    let jump = format!("ssh -F none -i {} -oIdentitiesOnly=yes -oBatchMode=yes -oStrictHostKeyChecking=no \
+                        -oUserKnownHostsFile=/dev/null -p {port} -W %h:%p %r@127.0.0.1", dir.join("user_key").display());
+    let mut stream = through(jump).unwrap_or_else(|e| panic!("ssh connect through a jump host failed: {e}"));
+    read_sentinel(&mut stream);
+    let sent = [vec![b'y'; 1 << 20], b"goodbye".to_vec()].concat();
+    stream.write_all(&sent).expect("write");
+    stream.finish();
+    assert!(stream.exit_status().expect("a status").success());
+    assert!(fs::read(dir.join("saved")).expect("saved") == sent);
+    for proxy in ["false", "/no/such/program %h"] {
+        let error = through(proxy.to_string()).err().expect("connected through nothing");
+        assert!(error.contains("ProxyCommand") && error.contains(proxy.split(' ').next().unwrap()), "{error}");
+    }
+
     // none of these connections had to ask about the key again
     assert_eq!(asked.load(Ordering::Relaxed), 1);
 

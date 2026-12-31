@@ -46,7 +46,7 @@ copypasta = { version = "0.10", default-features = false, features = ["x11"] }
 russh = { version = "0.67", optional = true, default-features = false, features = [
     "ring", "key-rsa", "key-ecdsa", "key-encryption", "kex-dh", "kex-mlkem", "cipher-aes-ctr", "cipher-aes-gcm", "hash-sha1",
 ] }
-tokio = { version = "1", optional = true, default-features = false, features = ["rt", "net", "sync", "io-util", "macros"] }
+tokio = { version = "1", optional = true, default-features = false, features = ["rt", "net", "process", "sync", "io-util", "macros"] }
 
 [target.'cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
 turbojpeg = { version = "1.3.2", default-features = false, features = ["require-simd"] }
