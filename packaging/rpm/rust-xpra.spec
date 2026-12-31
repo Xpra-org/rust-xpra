@@ -33,7 +33,7 @@
 %global turbojpeg_static %(pkg-config --atleast-version=3.0 libturbojpeg 2>/dev/null && echo 0 || echo 1)
 
 Name:				rust-xpra
-Version:			0.3.1
+Version:			0.5.0
 Release:			1%{?dist}
 Summary:			Xpra client written in Rust
 # the client itself is GPL-3.0-or-later; `src/client/font.rs` is the Spleen 8x16
@@ -42,8 +42,8 @@ License:			GPL-3.0-or-later AND BSD-2-Clause
 URL:				https://github.com/Xpra-org/rust-xpra
 Packager:			Antoine Martin <antoine@xpra.org>
 Vendor:				https://xpra.org/
-# the "Source code (tar.gz)" of https://github.com/Xpra-org/rust-xpra/releases/tag/v0.3.1;
-# the `#/` fragment renames the github archive to something less ambiguous than `v0.3.1.tar.gz`
+# the "Source code (tar.gz)" of https://github.com/Xpra-org/rust-xpra/releases/tag/v0.5.0;
+# the `#/` fragment renames the github archive to something less ambiguous than `v0.5.0.tar.gz`
 Source0:			%{url}/archive/refs/tags/v%{version}.tar.gz#/%{name}-%{version}.tar.gz
 
 # `edition = "2024"` needs rust 1.85. `Cargo.lock` is not in the source tree, so cargo
@@ -134,6 +134,67 @@ install -D -p -m 644 packaging/%{name}.1 %{buildroot}%{_mandir}/man1/%{name}.1
 
 
 %changelog
+* Mon Nov 09 2026 Antoine Martin <antoine@xpra.org> 0.5.0-1
+- Bump version to 0.5.0.
+
+* Mon Nov 09 2026 Antoine Martin <antoine@xpra.org> 0.4.0-1
+- 🔧 Platforms, build and packaging:
+   ship a CycloneDX SBOM with every release binary
+   cover the protocol layer with tests
+- ✨ Features:
+   add `-v` to raise the log level
+   send the local display size and per-monitor layout in the hello packet
+   send monitor-relative coordinates with every position
+   map server window positions back to local coordinates
+   place new windows by their client area, not their frame
+   handle interrupts gracefully —
+   `SIGINT`/`SIGTERM`/`SIGHUP` and the Windows console events tell the server why we are leaving
+   fix the Super key, the dead keys and the non-ascii ones
+   take the modifier names from the server's keymap
+   detect the keyboard layout on Windows and allow `XPRA_KEYBOARD_LAYOUT` overrides
+   name the shifted punctuation keysyms
+   don't confine the pointer to override-redirect windows
+   don't lock the cursor when it cannot be confined
+   don't report the geometry of a minimized window
+   scale windows on HiDPI displays, with `XPRA_DESKTOP_SCALING` to override the display's scale factor
+   show the macOS Dock icon only while there is a window
+   handle server-requested window resizes through `window-resized`
+   honour window attention requests
+   support transient and parent windows, modal dialogs and relative popup positioning —
+   window ownership on MS Windows, macOS and X11; modal state on MS Windows and X11
+   honour skip-taskbar on MS Windows and X11, and skip-pager on X11
+   use the application's class and instance for window grouping on X11 and Wayland
+   honour window types on X11
+   honour sticky window state on X11
+   apply window opacity on X11
+   honour shaded window state on X11
+   place windows on the server-requested workspace on X11
+   set server-provided icon titles on X11
+- 🌈 Encodings:
+   vectorise the draw blit
+   present only the regions that changed
+   handle JPEG and PNG draw decode errors
+- 🖧 Network:
+   work with servers running without backwards compatibility —
+   every packet is accepted under both its legacy and its current name, and nothing sent depends
+   on the server's `BACKWARDS_COMPATIBLE` mode any more
+   raise the minimum supported server version to 7.0
+   fix draw acknowledgement packet compatibility
+   advertise window forwarding in the `window` namespace
+   handle the modern cursor packets
+   handle the `encoding-set` packet
+   don't ping a server that advertises no ping capability
+   reply to pings under the current packet name
+   advertise notifications under the current name too
+   don't panic on a hash key the server did not send
+   take the remote xpra executable path as `--remote-xpra=PATH`
+   take the SSH command and its options as `--ssh=COMMAND`
+   support PuTTY's Plink with non-default SSH ports
+   send the keyboard layout in a `keyboard-config` packet
+   report the client version in the hello packet
+- Documentation:
+   document macOS support
+
 * Sat Aug 01 2026 Antoine Martin <antoine@xpra.org> 0.3.1-1
 - 🔧 Platforms, build and packaging:
    build on older distributions

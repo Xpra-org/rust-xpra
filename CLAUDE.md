@@ -2,17 +2,19 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+For version updates, follow the complete checklist in [AGENTS.md](AGENTS.md).
+
 ## Project status
 
 Proof-of-concept [Xpra](https://xpra.org/) client written in Rust, for MS Windows and Linux (X11 and Wayland).
 Not usable yet: `tcp`/`ssl`/`ws`/`wss` connections (`ssl`/`wss` verify certificates against the system trust
-store, with `--ssl-insecure` to opt out; there is still no way to trust a private CA — see
+store, or with `--verify-tls` against a given certificate, or not at all — see
 `README.md`), plus `ssh` (via a subprocess by default, or in-process with `--features ssh-native`);
 no server/audio/clipboard support. Password
 authentication *is* supported (the `hmac+sha256` challenge digest only — see the `challenge` flow below and
 `README.md`). See `README.md` for known Linux/Wayland limitations (window positioning, override-redirect, NumLock
 — all downstream of Wayland not letting clients query/set absolute desktop position or create truly unmanaged
-windows). MS Windows has a system tray icon with an `Exit` menu entry, which doubles as the notification
+windows). MS Windows has a system tray icon with a `Disconnect` menu entry, which doubles as the notification
 backend (server notifications become tray balloons — `src/client/tray.rs`); Linux has no tray
 (StatusNotifierItem would need D-Bus, the XEmbed tray is X11-only) and therefore only logs notifications.
 
@@ -27,15 +29,15 @@ see `build.rs` under "Known repo quirks"; without one the build still succeeds, 
 ```shell
 cargo build
 ./target/debug/xpra HOST:PORT     # xpra.exe on Windows
-./target/debug/xpra wss://HOST:PORT/
+./target/debug/xpra wss://HOST[:PORT]/
 ./target/debug/xpra               # no argument: ask for the details (src/client/connect_dialog.rs)
 ./target/debug/xpra --help        # or -h: the target forms and the environment variables
 ./target/debug/xpra --version     # `CLIENT_VERSION` only (= the crate version)
 ```
 
-`src/lib.rs` holds both versions and they must not be conflated: `VERSION` ("6.4") is the *xpra
-protocol* version announced to the server in the hello, `CLIENT_VERSION` is this crate's own
-(`env!("CARGO_PKG_VERSION")`) and is the only one `--version` prints.
+`src/lib.rs` defines `CLIENT_VERSION` (`env!("CARGO_PKG_VERSION")`), sent as `version` in the hello
+and printed by `--version`. The server accepts any `version` and only validates `protocol-version`
+when present; `MIN_PROTOCOL_VERSION` is the oldest server this client supports.
 
 `.cargo/config.toml` sets `TURBOJPEG_SOURCE=pkg-config` + `TURBOJPEG_STATIC=1` so that `turbojpeg` links against
 the system libjpeg-turbo (needs its dev headers, and version >= 3.0) instead of compiling `turbojpeg-sys`' vendored
@@ -68,10 +70,16 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     `protocol://host:port/path` URI. `Scheme` is one of `Tcp`/`Tls`/`WebSocket`/`WebSocketTls`/`Ssh`/`Socket`
     (`tcp`/`ssl`/`ws`/`wss`/`ssh`/`socket`); anything else is rejected. `socket:///absolute/path` and its bare
     `/absolute/path` shorthand put the pathname in `address` and leave `path` empty.
-    `host_only` strips the port for use as the TLS SNI/hostname argument (handles bracketed IPv6 correctly).
-    `Ssh` alone allows a `user@` authority prefix (→ `username`) and defaults the port to 22 if omitted (the other
-    schemes always require an explicit port); its `path` is stripped of the leading `/` since it's passed through
-    as a bare xpra display number, not a URI path.
+    `address` always ends in a port, bar for `Socket`: `with_port` checks the one given, or adds
+    `Scheme::default_port` - 80 for `ws` and 443 for `wss` (RFC 6455 section 3), 22 for `ssh`. `tcp`, `ssl` and a
+    bare `host` have none and are rejected with "missing port", since the standard library would call that an
+    "invalid socket address". The colons inside `[...]` are not a port; an unbracketed `::1:10000` is still
+    accepted, with the port after the last colon.
+    `host_only` strips the port, and the brackets of an IPv6 address, for use as the TLS SNI/hostname argument.
+    `Target::http_host` is what goes in the websocket `Host` header: without the port when it is the scheme's
+    default, as browsers write it, because a reverse proxy may match that header exactly.
+    `Ssh` alone allows a `user@` authority prefix (→ `username`); its `path` is stripped of the leading `/` since
+    it's passed through as a bare xpra display number, not a URI path.
   - `net/connection.rs`: `Connection` is an enum (`Tcp`/`Tls`/`WebSocket`/`WebSocketTls`/`Ssh`, plus Unix-only
     `Socket`) implementing
     `Read`/`Write` by dispatching to whichever transport is active, so the rest of the codebase (`io.rs`,
@@ -85,11 +93,13 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
   - `net/tls.rs`: `ssl://`/`wss://`, via `native-tls` (OpenSSL/Schannel/Security.framework) rather than a
     hand-rolled implementation — unlike WebSocket masking, TLS encryption is a real security boundary.
     The certificate chain and the hostname **are verified** against the platform trust store, which is what
-    `native-tls` does with no configuration at all; `--ssl-insecure` turns both off
-    (`danger_accept_invalid_certs`/`danger_accept_invalid_hostnames`), mirroring the go client's flag of the same
-    name, and `main::connect` rejects that flag on a target that is not `ssl://`/`wss://`. There is still no way
-    to trust a private CA, so that flag is the only escape hatch for the self-signed certificates xpra servers
-    commonly use; see `README.md`. `SharedTlsStream` wraps the single
+    `native-tls` does with no configuration at all. `--verify-tls` (`tls::Verify`) changes that, and
+    `main::connect` rejects it on a target that is not `ssl://`/`wss://`: `=PATH` trusts the certificates in that
+    file **instead of** the platform's (`disable_built_in_roots`), for a private CA or a self-signed certificate,
+    and still verifies the hostname; `=false` turns both checks off
+    (`danger_accept_invalid_certs`/`danger_accept_invalid_hostnames`). The file is read while parsing the command
+    line. It is PEM, or DER if it is not UTF-8: `Certificate::stack_from_pem` must not see the latter, since it
+    panics on Windows. `SharedTlsStream` wraps the single
     `TlsStream` in an `Arc<Mutex<_>>` so the reader thread and the UI thread (writer) can share it — a single TLS
     session isn't safe for concurrent use by two threads (see xpra's own `SSLSocketConnection`, which hits the
     same OpenSSL issue). The socket is put in **true non-blocking mode**, not a read *timeout* on an otherwise-
@@ -103,6 +113,10 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     over the underlying stream (`TcpStream` for `ws://`, `SharedTlsStream` for `wss://`) via the `CloneableStream`
     trait, whose `write_frame` is what routes TLS writes through the atomic `SharedTlsStream::write_all` above.
     Requires a `Sec-WebSocket-Protocol: binary` header for the xpra server to accept the upgrade.
+    When the upgrade is refused, `refusal` adds the first line of the response's body to the error, which is often
+    the only place with the reason: only for `text/plain` with a `Content-Length`, at most 1024 bytes, stopping at
+    the end of that line rather than waiting for the rest, and without control characters, since it ends up in a
+    terminal.
     `WebSocketStream` buffers one reassembled (defragmented) message at a time and serves it through `Read`,
     transparently answering pings.
   - `net/sha1.rs`: a self-contained SHA1 (only used for the websocket accept-hash, not security-sensitive) — has
@@ -112,43 +126,70 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     the FIPS-180 and RFC 4231 test vectors (`cargo test`). Hand-rolled rather than pulling in a crypto crate,
     matching the rest of `net/`; `hmac_sha256_hex` returns the lowercase-hex ASCII form xpra puts on the wire.
   - `net/ssh/`: `ssh://`, in **two mutually exclusive implementations** picked at build time. Both expose the same
-    `connect()` signature and the same `SshStream` type, so `net/connection.rs` and `main::connect` do not know
-    which is in use, and `mod.rs` holds what they share: the remote command `sh -c 'if command -v "xpra" ...;
-    then xpra _proxy [DISPLAY]; else ...; fi'`, matching what xpra's own client runs over ssh (see
+    functions and the same `SshStream` type, so `net/connection.rs`, `main.rs` and the client do not know which is in
+    use: anything one of them gains (`kill`, `finish`, `exit_status`, `is_remote_failure`, `can_ask`,
+    `split_command`) the other needs too, and `cargo test` has to pass with and without `--features ssh-native`.
+    `mod.rs` holds what they share. The remote command is `sh -c 'if command -v "xpra" ...; then xpra
+    _proxy [DISPLAY]; else ...; fi'`, matching what xpra's own client runs over ssh (see
     `xpra/net/ssh/exec_client.py:get_ssh_command` upstream) — `xpra _proxy` bridges stdin/stdout on the remote end
-    to the target display's existing unix-domain socket — plus `SshPrompt`, the two callbacks (`secret`,
-    `confirm`) through which prompting enters, since `net/` is the library half and cannot reach the dialogs and
-    pinentry in `client/` (`client/ask.rs` builds it).
-    - `ssh/exec.rs` (**the default**): shells out to the system `ssh` binary (`std::process::Command`) and treats
-      its stdin/stdout pipes as the byte stream — no SSH library in the default build, mirroring the `tcp`/`ws`
-      hand-rolled-over-a-library preference here. `SshStream` wraps `ChildStdin`/`ChildStdout` each in their own
-      `Arc<Mutex<_>>` purely so `try_clone()` can hand the reader thread its own handle; unlike `SharedTlsStream`
-      these two mutexes are never actually contended, since stdin and stdout are independent pipes (only the UI
-      thread ever locks `stdin`, only the reader thread ever locks `stdout`). The spawned `Child` is moved into a
-      dedicated reaper thread that blocks on `child.wait()`, since `Child::drop` neither kills nor waits on the
-      process and would otherwise leave a zombie once ssh exits. Authentication must not require interactive
-      stdin (it carries the xpra protocol); host-key/password prompts still work since OpenSSH reads those from
-      the controlling terminal, not stdin — ssh's stderr is inherited so such prompts/errors are visible. It
-      ignores `SshPrompt`: `ssh` does its own asking.
+    to the target display's existing unix-domain socket. `ssh::Settings` has the two command-line options that only
+    mean something for `ssh://` (`main::connect` rejects either on any other target, the dialog's included):
+    `--ssh`, below, and `--remote-xpra=PATH`, which replaces the bare `xpra` name in that script (shell-quoted, still
+    behind the `command -v` guard) for a remote install that is not on the login shell's `PATH`. `SshPrompt` is the
+    two callbacks through which prompting enters, since `net/` is the library half and cannot reach the dialogs and
+    pinentry in `client/` (`client/ask.rs` builds it); it also adds up how long the user took to answer (`waited`),
+    which `connect_within` and the hello timer leave out of `--timeout`.
+    - `ssh/exec.rs` (**the default**): shells out to the system `ssh` binary (or `--ssh`'s, below;
+      `std::process::Command`) and treats its stdin/stdout pipes as the byte stream — no SSH library in the default
+      build, mirroring the `tcp`/`ws` hand-rolled-over-a-library preference here. It ignores `SshPrompt`: `ssh` does
+      its own asking.
+      - `--ssh=COMMAND` replaces the `ssh` program itself, options included (a `ProxyCommand`, typically).
+        `split_command` splits it into words — whitespace separates, `'`/`"` group, and a backslash is an
+        *ordinary* character, unlike the python client's `shlex`, so Windows paths arrive intact. Our own
+        arguments (`-x -T`, `-p`, `-l`, host, remote command) go **after** its words; since OpenSSH keeps the
+        first value it sees for an option, a `-p`/`-l`/`-oPort=`/`-oUser=` in `--ssh` overrides the target's —
+        documented, keep the order. `is_plink` (file name `plink`/`plink.exe`, any case or separator) swaps `-p`
+        for PuTTY's `-P`; plink takes the other flags as they are.
+      `SshStream` wraps `ChildStdin`/`ChildStdout` each in
+      their own `Arc<Mutex<_>>` purely so `try_clone()` can hand the reader thread its own handle; unlike
+      `SharedTlsStream` these two mutexes are never actually contended, since stdin and stdout are independent pipes
+      (only the UI thread ever locks `stdin`, only the reader thread ever locks `stdout`). The spawned `Child` is
+      kept, for its exit status (`exit_status`, what the reader reports instead of a bare end of file) and so that
+      `finish`/`kill` can end it: closing `stdin` is the polite way, and a kill follows if that is not enough.
+      On Windows it is also put in a job object (`net/job.rs`) with `KILL_ON_JOB_CLOSE`, one per ssh, so that it
+      and the `ProxyCommand` it starts die with the client even when that is killed. `is_remote_failure` is what
+      `--reconnect` stops at: a status that comes from the remote command. 255 (1 for plink) is ssh's own, and
+      so is the -1 that the ssh of Windows ends with when it loses a connection it had.
+      Authentication must not require
+      interactive stdin (it carries the xpra protocol); host-key/password prompts still work since OpenSSH reads
+      those from the controlling terminal, not stdin — ssh's stderr is inherited so such prompts/errors are visible.
+      On Windows without a visible console (`can_ask`) nobody would see one, so `-oBatchMode=yes` is added.
     - `ssh/native.rs` + `ssh/auth.rs` + `ssh/host.rs` (`--features ssh-native`): speaks SSH itself through
       `russh`, for the hosts where there is no usable `ssh` binary — a corporate workstation where the OpenSSH
       client is absent or blocked by policy. It is **not** a superset of the above: no `ssh_config`, no
-      `ProxyJump`, no host certificates, no FIDO/PKCS#11 keys, no GSSAPI/Kerberos. Off by default, and the
+      `ProxyJump`/`ProxyCommand`, no host certificates, no FIDO/PKCS#11 keys, no GSSAPI/Kerberos, and `--ssh` is an
+      error rather than ignored (`split_command`). Off by default, and the
       default build's dependency graph is unchanged (an optional dependency nothing enables does not appear in
       `cargo tree`, so `docs/dependency-graph.html` stays byte-identical — that is the check that the feature is
       really off). The traps:
+      - **The settings are those of two sibling projects that use russh in production**: `ring`, not
+        the default `aws-lc-rs`; `nodelay`, off by default in russh; a keepalive every 30 seconds, 3 of them. Since
+        0.67 every algorithm is a cargo feature: leaving one out of the list in `Cargo.toml` silently stops offering
+        it, and without `hash-sha1` the hashed names in a `known_hosts` never match. Stay on a version with no
+        advisories (<https://osv.dev/list?q=russh&ecosystem=crates.io>): 0.65.0 and older have some.
       - **The bridge is blocking-over-async.** russh is async and `Connection` is not, so the session runs on a
         dedicated thread with a `new_current_thread` runtime and `SshStream` is a pair of channels into it: an
-        unbounded queue of `(bytes, ack)` outbound, a `std::sync::mpsc` of chunks inbound. `connect()` blocks
-        until the handshake, authentication and `exec` have all succeeded, so a failure is still a failure to
-        *connect* (`ExitCode::SshFailure`, with no window ever opened).
-      - **The `yield_now` in `pump` is load-bearing, and measured.** `Channel::data_bytes().await` returns once
-        russh's session task has been *handed* the bytes, and russh's `poll_flush` is a no-op, so nothing in its
-        API means "the bytes are on the socket". Writing one packet and calling `process::exit` immediately —
-        which is what `disconnect_and_quit` amounts to — landed **0 of 15 bytes** at the far end without that
-        yield and all 15 with it. The session task shares the single-threaded runtime and is runnable the moment
-        the message is queued, so yielding before acknowledging the write lets it encrypt and write first.
-        Removing it silently breaks the goodbye packet, which no test can see.
+        unbounded queue of `Request`s outbound, each write with an ack, and a `std::sync::mpsc` of chunks inbound.
+        `connect()` blocks until the handshake, authentication and `exec` have all succeeded, so a failure is still a
+        failure to *connect* (`ExitCode::SshFailure`, with no window ever opened), and `can_ask` is always false:
+        there is nothing left to ask by the time the client sends its hello.
+      - **An acknowledged write is not on the wire yet**: `data_bytes().await` returns once russh's session task has
+        been *handed* the bytes. It is `finish` that delivers the goodbye packet: it closes the remote command's
+        input and waits, 2 seconds at most, for that to end. `tests/ssh.rs` checks it with a megabyte.
+      - **The end of a session is made to look like that of a process**: `exit_status` is the remote command's, or
+        `LOST` (255, OpenSSH's own) when there was none. The status usually comes *after* `ChannelMsg::Eof`, so only
+        `Close` ends the session. `kill` drops the whole runtime, and with it the socket and russh's own task;
+        dropping the last `SshStream` does the same, which is what ends a session that `--timeout` left behind.
       - **stderr has to be logged explicitly.** The exec path inherits ssh's stderr; here the remote command's
         stderr arrives as `ChannelMsg::ExtendedData`, and that is where `no xpra command found` shows up, so
         `step` logs it at warn. Without it a missing remote xpra looks like a session that simply hangs.
@@ -159,9 +200,9 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
         chunk, which the reader thread reads as the connection being lost.
       - `auth.rs` starts with `authenticate_none`, which is not an authentication attempt but the question "which
         methods do you take?" — the failure it draws lists them, and everything after skips what the server will
-        not accept. Every prompt is asked **at most once** (`SshPrompt` is one-shot by contract), so a wrong
-        password fails the connection instead of looping on the same answer. RSA is signed with SHA-512: an agent
-        signs with SHA-1 unless told otherwise, and modern servers refuse that.
+        not accept. Every method is tried **once**, so a wrong password fails the connection instead of
+        looping on the same answer; keyboard-interactive can have several questions, for a one-time code. RSA is
+        signed with SHA-512: an agent signs with SHA-1 unless told otherwise, and modern servers refuse that.
       - russh declares the `Signer` trait for agent-backed public-key authentication but **implements it for
         nothing**, despite a doc comment saying otherwise, so `auth.rs` implements it over `AgentClient`. The
         stream type is erased with `dynamic()` so that the Unix socket and the Windows named pipe
@@ -170,15 +211,20 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
         holding a POSIX path (`/c/Users/name`) that the process cannot open, which silently made every host
         unknown and every key invisible.
       - `host.rs` mirrors OpenSSH's `known_hosts` policy, and a **changed** key is refused outright, never
-        prompted for. `learn_known_hosts_path` leads with a newline, so the first entry it ever writes lands on
+        prompted for. Unlike OpenSSH it does not ask the server for the type of key it has on record, so a host known
+        by another type is an unknown one, as in the sibling projects. `learn_known_hosts_path` leads with a newline, so the first entry it ever writes lands on
         line 2 — which is the line number the error message quotes.
-      - There are no automated tests for the transport itself: `tests/ssh.rs` is an `#[ignore]`d integration test
-        that starts a real `sshd` on a free port and connects through it, which the CI job `ssh-native` runs.
-        Everything reachable without a server (the inbox, the write acknowledgement, `known_hosts`, identity
-        order, address splitting) is unit-tested next to the code.
+      - `client/ask.rs` has an answer given up front win over asking (`XPRA_SSH_ACCEPT_NEW_HOST`,
+        `XPRA_SSH_PASSWORD`), or an unattended client would wait for good. On Windows the host key question falls back
+        to a `MessageBoxW`, which works before there is a winit event loop. pinentry says `ERR` both for "No" and for
+        having no terminal to ask on: `pinentry::confirmed` tells them apart by the code.
+      - `tests/ssh.rs` is an `#[ignore]`d integration test that starts a real `sshd` on a free port and connects
+        through it, which the CI job `ssh-native` runs: `cargo test --features ssh-native -- --include-ignored`.
+        Everything reachable without a server is unit-tested next to the code.
   - `net/io.rs`: packet framing over a `Connection` — 8-byte header (`'P'` magic, flags byte where bit 2 must be
     `FLAGS_YAML`, compression byte, chunk byte, 4-byte big-endian payload length) followed by the payload, written
-    as a single `Connection::write_all` call. We write only YAML-encoded, uncompressed, unchunked packets (the
+    as a single `Connection::write_all` call. Over ssh the first packet is read with `read_first_packet`, which
+    skips (and logs) what the login shell printed ahead of it, up to 64K. We write only YAML-encoded, uncompressed, unchunked packets (the
     header's compression/chunk bytes are always 0 outbound), and reject a non-YAML main packet on read.
     **Out-of-band chunks are supported inbound** (hello capability `chunks: true`): rather than base64-inlining a
     large binary item into the YAML payload, the server sends it as its own packet whose header's chunk byte is
@@ -231,15 +277,13 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     X11-style `keycode`/`keyname` xpra expects from winit's `PhysicalKey`/`Key` — see inline comments; extend the
     `NamedKey`/punctuation tables there if a real server session shows a key not being recognized.
     - **Nothing sent is conditional on the server's backwards-compatible mode.** The hello opens
-      with `protocol-version: [6, 6]` (`MIN_PROTOCOL_VERSION`, `src/lib.rs`) — the oldest peer
+      with `protocol-version: [7, 0]` (`MIN_PROTOCOL_VERSION`, `src/lib.rs`) — the oldest peer
       this client is willing to talk to, which a server checks against its own version
       (`protocol_compat_check`, xpra `util/version.py`, reached from `_process_hello`) and refuses
       with "incompatible version" rather than failing later on a packet type it has never heard
-      of. It is the mirror image of the same key in the server's hello, which announces *its*
-      minimum (`MIN_PROTOCOL_VERSION`, xpra `net/common.py`: `(5, 1)` in backwards-compatible mode,
-      `(6, 6)` without it); we do not check that one, since the protocol version we announce
-      (`VERSION`, "6.4") is older than the packets we actually speak and would fail it. A server
-      too old to know the key at all simply ignores it.
+      of. The hello's `version` is informational and reports `CLIENT_VERSION`. We do not currently
+      check the server's own `protocol-version`. A server too old to know the key at all simply
+      ignores it.
     - **Packet names use the post-6.5 forms.** xpra 6.5 renamed most client→server packets and put
       the old names behind `add_legacy_alias(...)` calls that only run when the server has
       `BACKWARDS_COMPATIBLE` (`XPRA_BACKWARDS_COMPATIBLE`, default on); the
@@ -252,8 +296,9 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
       in backwards-compatible mode, `window-draw-ack` without it), but its wid-first replacement
       `window-ack` — `wid, w, h, seq` — is named unconditionally and its handler registered in both
       modes (xpra `server/subsystem/window.py` `_process_ack`), so that is the only one sent. It
-      arrived in 6.6, not 6.5: a 6.5 server has no `window-ack` at all, which is why the real
-      minimum server version is 6.6, which is what `MIN_PROTOCOL_VERSION` announces. To check for
+      arrived in 6.6, not 6.5: a 6.5 server has no `window-ack` at all, so the packets alone need
+      6.6. `MIN_PROTOCOL_VERSION` announces 7.0 regardless, the oldest release supported and
+      tested (7.0 and 8.0 servers both verified). To check for
       regressions, run a server with `XPRA_BACKWARDS_COMPATIBLE=0`: it then refuses every legacy
       name outright.
       Two hello capabilities are part of the same move: the packet encoder (`encoders: ["yaml"]`) and
@@ -288,7 +333,7 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
       (xpra `server/source/cursor.py`), so only `cursor-data` and `cursor-default` can arrive and
       the legacy `cursor` packet — pointer coordinates and cursor-size list included — is not
       handled at all. Still unimplemented in either spelling: `window-restack`/`restack-window`,
-      `window-resized`, the file-transfer and webcam families. Adding an incoming rename means
+      the file-transfer and webcam families. Adding an incoming rename means
       matching both names on one arm.
     - **Server encodings** (`process_encoding_set`): `["encoding-set", {"encodings": {...},
       "video": {...}}]` carries the picture encodings the server can send. It is a packet rather
@@ -349,8 +394,8 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
       (verified: `client.0.notification=False` in `xpra info`). Sending both gives
       `notification=True` in either mode.
     - **Local display**: the hello carries a nested `display` caps dict holding `desktop_size`
-      (the bounding box of every monitor, in physical pixels) and `monitors` (their individual
-      geometries). Both come from `local_monitors`/`total_display_size`, measured in `resumed`
+      (the bounding box of every monitor, in server pixels — see **HiDPI** below) and `monitors`
+      (their individual geometries). Both come from `local_monitors`/`total_display_size`, measured in `resumed`
       since that is the first callback with an `ActiveEventLoop` — winit enumerates monitors
       through it — and cached on `XpraClient` so the challenge-reply hello matches. The server
       logs the total as "client total display size" and a seamless server resizes its virtual
@@ -365,11 +410,10 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
         attributes is no longer read — which is why `show-desktop` had to move *into* the dict.
       - `resize-events: false` opts out of the server's legacy `desktop_size` notifications, which
         this client could not act on: it cannot resize the local display.
-      - Monitor geometries are **physical** pixels with their raw, possibly negative coordinates
-        (a monitor left of the primary one on Windows); the server rebases them itself
-        (`get_normalized_monitor_definitions`). This is why no `scale-factor` is sent — xpra's own
-        client reports GDK *logical* geometry plus an integer scale, and mixing the two
-        conventions would have the server apply the scale twice. `width-mm`/`height-mm` are
+      - Monitor geometries are **server** (logical) pixels with their raw, possibly negative
+        coordinates (a monitor left of the primary one on Windows); the server rebases them itself
+        (`get_normalized_monitor_definitions`). No `scale-factor` is sent: the geometry is already
+        logical, as GDK's is in xpra's own client. `width-mm`/`height-mm` are
         omitted too: winit exposes no physical dimensions and a number invented from an assumed
         DPI would poison the server's DPI heuristics.
       - The keys of the `monitors` dict are indices as *strings*, all our JSON-as-YAML writer can
@@ -381,6 +425,24 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
       The legacy `screen_sizes` list is not sent: `monitors` replaced it in xpra 4.4, and the
       server only falls back to parsing it when a client sends no `monitors`
       (`get_monitor_definitions`).
+    - **HiDPI** (`scaling.rs`): the session runs in *logical* pixels — physical ones divided by
+      the primary monitor's scale factor, one factor for the whole session — and every window is
+      drawn scaled up by it. Without this a 2x display shows every remote window at half size:
+      the server lays out and renders for the pixel count we report. It is what xpra's own client
+      gets from GTK, which works in logical pixels. Sending a `dpi` instead does **not** work
+      (verified against 7.0): the server reads it only from the *top level* of the hello, only
+      after it has already configured the virtual screen, and applies it only through xsettings,
+      which are off on a seamless server — so windows stay small. The conversions are at the
+      edges only: monitors and `desktop_size` (`local_monitors`), window placement and size
+      constraints going out to winit (`to_local`), `get_geometry`/`absolute_position` coming back
+      (`to_server`), and the cursor image (`scale_rgba`). `XpraWindow` keeps its framebuffer in
+      server pixels and its softbuffer surface in physical ones; `draw_screen` samples one into
+      the other through per-axis nearest-neighbour maps, with damage rectangles in *surface*
+      coordinates (`surface_rect`), and at a factor of 1 falls back to the plain copy it always
+      did. `XPRA_DESKTOP_SCALING=off` (or a number) overrides the factor, named after xpra's
+      `--desktop-scaling`. Verified on a 2x Retina Mac against a 7.0 server: the server sees a
+      1512x982 desktop, windows open at their natural size (gnome-calculator 365x496 points),
+      clicks land on the right button, and resizing/moving round-trips exactly.
     - **Monitor-relative coordinates**: every outgoing packet carrying a position sends, next to
       the absolute pair, a `{"index", "position"}` descriptor naming the monitor the point falls on
       and its offset within that monitor — `monitor_relative_position` /
@@ -408,9 +470,32 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
       that monitor, negative or not. Which monitor gets named does not affect correctness: the
       server resolves the pair as `(monitor origin) + offset` with the offset measured against that
       same monitor, so the absolute point it lands on is the same whichever one is picked.
+    - **Resize counter**: `window-move-resize` (field 6) and `window-resized` (field 4) end with
+      a per-window counter, which `XpraWindow.resize_counter` keeps and `window-configure` echoes
+      as `resize-counter`. A configure carrying an older counter than the latest one sent was
+      sent before we saw the application's own move, so the server ignores its geometry
+      (`is_stale_configure`, xpra `server/source/window.py`) instead of undoing that move.
+      **It starts at 1, not 0**: 1 is the geometry of the `window-create` itself, and 0 tells the
+      server that the client does not use counters at all, so none of its configures are ever
+      stale. Verified against upstream main by freezing the client (`kill -STOP`), moving its
+      local window and the remote one, then resuming it: the server logs `resize counter 1 is out
+      of date` and the application's position stays. A 7.x server reads the key but never
+      increments its own counter, so nothing changes there. Not sent with pointer events: the
+      server only reads it there alongside `window-position`, which this client does not send.
     - **Window metadata**: `metadata.supported` is limited to the properties this backend applies:
       title, decorations, fullscreen, maximized/iconic state, above/below level, size
-      constraints — and `override-redirect`, which is not applied but *classifies* the window.
+      constraints, attention-requested (an informational `request_user_attention`, never for an
+      override-redirect window), skip-taskbar (Windows and X11), skip-pager, sticky and shaded (X11), class-instance (X11 `WM_CLASS`, Wayland
+      `app_id`; creation only), window-type (X11 `_NET_WM_WINDOW_TYPE`, before mapping only), opacity (X11
+      `_NET_WM_WINDOW_OPACITY`; an X11 server sign-extends the 32-bit value, so a translucent one
+      arrives as a `Real` like 18446744071562067968 and only its low 32 bits are kept — see
+      `metadata_opacity`. Not on Windows: winit rewrites `GWL_EXSTYLE` from its own flags on every
+      state change, which would drop the `WS_EX_LAYERED` it needs), workspace (X11
+      `_NET_WM_DESKTOP`, sign-extended the same way; 65535 is "unset" and ignored, 0xffffffff is
+      "all", and anything past the local `_NET_NUMBER_OF_DESKTOPS` is rejected. **One-way**: a
+      window the user moves is not reported back, and the hello sends no desktop count or names,
+      so a stock server has a single desktop and only ever sends 0), icon-title (X11
+      `_NET_WM_ICON_NAME`) — and `override-redirect`, which is not applied but *classifies* the window.
       The same `apply_window_metadata` path handles initial `new-window`/`window-create` metadata
       and incremental `window-metadata` packets; fixed minimum/maximum sizes disable resizing.
       The list is a filter the server applies to **every** metadata property it would send
@@ -423,6 +508,35 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
       unchanged in both modes, as xpra's own client does
       (`client/subsystem/window/manager.py`). Trays are overloaded onto `window-create` the same
       way (`tray: true`), but we never advertise system-tray forwarding, so none are ever sent.
+    - **Window relations** (`transient-for`, `parent`, `relative-position`, `modal`): the window
+      a dialog or popup belongs to is its `transient-for`, or failing that its `parent`, and only
+      counts if we already have that wid (`XpraWindow.owner`). The values are wids; on an X11
+      server they are also X11 window ids, so a `transient-for` naming an unforwarded window
+      (the root) is simply not found. Each platform attaches the owner differently, and
+      winit's cross-platform `with_parent_window` is the wrong call on two of them:
+      - **Windows**: `with_owner_window` (an *owned* window: above its owner, minimized with
+        it, not in the taskbar). `with_parent_window` would make a `WS_CHILD` clipped to the
+        parent. Modal has no hint there, so `update_modal_owners` *disables* every window that
+        owns an open modal one, which is what GDK does. It must re-enable the owner before the
+        modal window is dropped, or Windows activates another application. Caveat: Windows
+        destroys owned windows along with their owner, so an owner closed first takes the
+        dialog's local window with it.
+      - **macOS**: `with_parent_window`, which is `addChildWindow:ordered:`. Nothing for modal:
+        AppKit's modality is a blocking run loop.
+      - **X11**: `with_parent_window` *embeds* the window, so `client/x11_hints.rs` sets
+        `WM_TRANSIENT_FOR` and `_NET_WM_STATE_MODAL` itself, over a second x11rb connection
+        opened on first use (x11rb is already linked by winit/softbuffer). It does the same for
+        every other X11-only hint: a window with *any* `InitialHints` to set is created hidden
+        and only shown once they are, since the WM reads them at map time; a later change goes
+        through the EWMH client message instead. A flag that is nothing more than a
+        `_NET_WM_STATE_*` atom only needs an entry in `WindowMetadataUpdate::net_wm_states`. Mutter/Muffin ignore
+        that message for `MODAL` (verified with `wmctrl` as well), so in practice modal is
+        decided at map time, as it is for GTK's own `set_modal`.
+      - **Wayland**: nothing; winit exposes no `xdg_toplevel.set_parent`.
+      The owner is fixed at creation everywhere except X11, where it is just a property.
+      `relative-position` (sent with `parent` by a Wayland server for its xdg_popups, whose
+      geometry is then relative) places the window at the parent's client-area origin plus the
+      offset, at creation and on later updates, like xpra's own client does.
     - **Clipboard** (plain text only, `clipboard.rs` + the `process_clipboard_*` handlers): the
       server claims the clipboard with `clipboard-token` in backwards-compatible mode and with
       `clipboard-data` otherwise — the same event, but the second is not a rename: the targets,
@@ -452,25 +566,35 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
       (env path) or without it (pinentry / dialog path) and confirm `startup complete!`.
   - `auth_dialog.rs`: the built-in password prompt (`AuthDialog`) used when there is no
     `XPRA_PASSWORD` and no `pinentry` — a plain `winit`+`softbuffer` window drawn like `XpraWindow` but
-    self-contained: it collects a password (echoing only `*`) and reports `Submit`/`Cancel` to `client.rs`, which
+    self-contained: it collects a password (echoing only `●`) and reports `Submit`/`Cancel` to `client.rs`, which
     routes its events in `window_event` *before* the `id_map` lookup (the dialog has no `wid`).
     Works on every platform, so it is the universal fallback (Windows without GnuPG in particular).
   - `connect_dialog.rs`: the **connection dialog** (`ConnectDialog`), shown when the binary is started with no
     argument at all — protocol drop-down (`tcp`/`ssl`/`ws`/`wss`/`ssh`, each pre-filling the port with its
-    default: 10000, or 22 for ssh), host, port, optional username and password, plus `Cancel`/`Connect`. It only
+    default: 10000, or 22 for ssh), host, port, a display (ssh only, beside the port), optional username and
+    password, plus `Cancel`/`Connect`. It only
     *collects*: `handle_key`/`handle_mouse` return a `ConnectAction`, whose `Connect(ConnectDetails)` carries a
     URI in exactly the form `parse_target` takes on the command line (`build_uri`, unit-tested against
     `parse_target`) plus the username/password. Connecting, and the state machine around it, live in `main.rs`.
-    Two things it does that `auth_dialog.rs` does not: it is **DPI-aware** (a logical-size window, with the
-    layout written in the units of a 100% display and scaled through `px()`/`font_scale()`), and it hit-tests the
+    Like `auth_dialog.rs` it is **DPI-aware** (a logical-size window, with the layout written in the units of a
+    100% display and scaled through `px()`, and a `Font` created at that scale); unlike it, it hit-tests the
     pointer itself (`Rect::contains` against rectangles computed in *physical* pixels, the same ones used to
     draw, so the two cannot drift apart). Fields freeze while a connection attempt is in flight (`Status`).
-  - `font.rs` + `paint.rs`: what both dialogs draw with, since there is no text or widget dependency here.
-    `font.rs` is Spleen 8x16 (BSD-2-Clause, credited in the file and in `README.md`), printable ASCII only,
+  - `field.rs`: the single-line text `Field` both dialogs edit their values with — caret, selection (shift+arrows,
+    Ctrl+A, mouse drag, double click), Ctrl+C/X/V straight through `copypasta` (there is no clipboard thread
+    before a session exists), horizontal scrolling. Traps: Ctrl+Alt is AltGr and must keep typing characters
+    (`@` on many layouts), and a password is never copied. `draw` records where each character ended up
+    (`stops`), which is what the mouse is matched against.
+  - `font.rs`/`gdi.rs` + `paint.rs`: what both dialogs draw with, since there is no text or widget dependency
+    here. The `font` module has two implementations of the same `Font`, picked in `mod.rs`: `gdi.rs` on Windows
+    (Segoe UI rasterized by GDI at the display's exact scale, blended in per channel so ClearType works) and
+    `font.rs` everywhere else. The latter is Spleen 8x16 (BSD-2-Clause, credited in the file and in `README.md`), printable ASCII only,
     converted from the upstream BDF with the bit order reversed so bit 0 is the leftmost column; it replaced a
-    public-domain 8x8 font that had to be drawn at double size and looked it. `paint.rs` is `fill_rect` and
-    `outline`. Both dialogs measure text by counting characters, which only works because the font is monospaced
-    (`font::GLYPH_W`/`GLYPH_H`, `font::text_width`).
+    public-domain 8x8 font that had to be drawn at double size and looked it. It only scales by whole
+    numbers and rounds *down*: rounding up made the text overflow the layout at 150%. Segoe UI is proportional,
+    so the dialogs must measure text with `Font::width`, never by counting characters. `paint.rs` is
+    `fill_rect`, `outline`, `Rect` and `create_centred` (the dialogs open in the middle of the primary monitor, with
+    the embedded xpra icon on Windows).
   - `remote_logging.rs`: **client→server log forwarding** (xpra's `--remote-logging=send`), plus the whole of the
     *local* log output. `RemoteLogger` is the global `log::Log`: it prints locally via `LocalLogger` *and* forwards
     info-and-above
@@ -520,7 +644,7 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
       terminated regardless of the answer, so there the goodbye is a race rather than a guarantee. No new
       crate or feature: `Win32_System_Console` is already enabled for the logger's ANSI setup.
   - `tray.rs` (Windows-only, `#[cfg(windows)]`): the notification-area icon, its right-click menu (a greyed
-    header naming the session, a separator, `Exit`) and the balloon notifications it raises. Hand-rolled on
+    header naming the session, a separator, `Disconnect`) and the balloon notifications it raises. Hand-rolled on
     `Shell_NotifyIconW` via the `windows` crate
     Media Foundation already pulls in — no new crate, just the `Win32_UI_Shell`/`Win32_UI_WindowsAndMessaging`/
     `Win32_System_LibraryLoader`/`Win32_Graphics_Gdi` features (that last one only because `WNDCLASSW` and
@@ -530,7 +654,7 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     (`0` = any window of the calling thread; dispatch goes to *that window's* class wndproc, ours not winit's),
     waiting in `MsgWaitForMultipleObjectsEx(.., QS_ALLINPUT, ..)`, which wakes on the shell's posted callback.
     So `Tray::new` is called from `XpraClient::resumed` on the UI thread and winit pumps it for free. The wndproc
-    can't reach the `ActiveEventLoop` that `quit` needs, so `Exit` posts a synthesized client-side `tray-exit`
+    can't reach the `ActiveEventLoop` that `quit` needs, so `Disconnect` posts a synthesized client-side `tray-exit`
     packet through the `EventLoopProxy` — same pattern as `send-ping`/`draw-decoded`. The wndproc must never call
     `PostQuitMessage`: it shares winit's message queue.
     (2) the window is a never-shown *top-level* window, **not** `HWND_MESSAGE` — message-only windows don't
@@ -538,6 +662,9 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     `TrackPopupMenu` runs a nested modal loop, so the session stops repainting while the menu is open; that is
     normal for a native app, not a bug. Cleanup is `impl Drop` (`NIM_DELETE` + `DestroyWindow`), which runs
     because `main::run` holds the `XpraClient` in a local and drops it on return, on the UI thread.
+    The label (tooltip and menu) is `label(session_name, target, status)`, set by `XpraClient::update_tray`. The
+    hidden window's *title* is the target, which is how `--disconnect=TARGET` (`tray::disconnect`) finds the
+    client to post `WM_DISCONNECT` to.
     **Notifications** ride on the same icon and are therefore Windows-only: `show_notification` /
     `close_notification` are `Shell_NotifyIconW(NIM_MODIFY, ..)` with `NIF_INFO` set on a *copy* of the stored
     `NOTIFYICONDATAW` (the stored one keeps the `NIF_ICON|NIF_MESSAGE|NIF_TIP` flags the `TaskbarCreated`
@@ -552,15 +679,31 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     landing in the Action Center rather than on screen is not a bug. `client.rs`'s `process_notify_show` still
     logs every notification on every platform (that log line is also what remote logging sends the server); the
     tray call is an extra `#[cfg(windows)]` step after it.
+  - `link.rs`: **is anybody at the other end?** The reader counts the bytes it gets (`Counted`) and the ping loop
+    compares: 3 pings (15 s) without a single one is `Silent` (windows and tray say *not responding*), 12 (60 s)
+    is `Dead`. `start_hello_timer` gives the server 60 s for its first packet. `--timeout` changes all of these
+    (`Limits`), and adds the only limit there is on connecting itself (`connect_within`, main.rs). Both end in `give_up`, which records
+    the verdict and calls `Connection::abort`, since the reader or the UI thread may be blocked on that very
+    connection; the reader then fails and reports the verdict. **On Windows `shutdown` alone does not wake a call
+    that is already blocked**, hence the `CancelIoEx` in `abort_tcp` (`net/connection.rs`).
+  - `dock.rs` (macOS only; a no-op elsewhere): the client is in the Dock and the app switcher only while it
+    has a window to show — `update_dock` in `client.rs` switches AppKit's activation policy between
+    `Regular` and `Accessory` on every window map/unmap, on the auth dialog, and at `startup-complete`
+    (an empty session starts without an icon). Before, a session whose last window had closed left a Dock
+    icon that did nothing when clicked, and winit has no hook for that click
+    (`applicationShouldHandleReopen`) nor a run-time activation policy, hence the direct AppKit call. It
+    uses the `objc2-app-kit`/`objc2-foundation` versions winit already links, so no crate is added.
   - `window.rs`: `XpraWindow` owns a `winit::window::Window`, a `softbuffer::Surface`, and a persistent
     `framebuffer: Vec<u32>` (softbuffer only hands you the *live* to-be-presented buffer on each
     `buffer_mut()` call, not a persistently addressable store, so `XpraWindow` keeps its own full-window pixel
     buffer as the source of truth). `paint()` converts decoded pixels (jpeg/webp/h264/mmap → `BGRA`,
     png → `RGBA8`) into
     softbuffer's `0x00RRGGBB` `u32` format per-pixel and writes the damaged sub-rect into `framebuffer`;
-    `draw_screen()` (on `WindowEvent::RedrawRequested`) copies the whole `framebuffer` into the surface buffer
-    and presents it; `resize()` reallocates `framebuffer` (zero-filled — relies on the server re-sending damage
-    after a `window-configure` round-trip rather than preserving old contents).
+    `draw_screen()` (on `WindowEvent::RedrawRequested`) copies the `framebuffer` into the surface buffer —
+    scaling it up on a HiDPI display, where the framebuffer is in server pixels and the surface in physical
+    ones (see **HiDPI** above) — and presents it; `resize()` takes the new *physical* inner size and
+    reallocates `framebuffer` at the server-pixel equivalent (zero-filled — relies on the server re-sending
+    damage after a `window-configure` round-trip rather than preserving old contents).
   - `draw_decoder.rs`: decodes `jpeg` (via `turbojpeg`), `png` (via `spng`) and `webp` (via `libwebp-sys`)
     payloads into raw pixel buffers — platform-independent, unchanged by the GUI backend. These are *stateless*
     (one packet in, one image out). `webp` uses `WebPDecodeBGRA`, which both allocates its output (so the pixels
@@ -579,8 +722,8 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     The traps, all of them easy to regress:
     - **The prefixes cross over.** We send `mmap.read` (the area *we* read from); the server looks it up as
       its write area (`write_caps = tdcaps.dictget("read")`, xpra `server/source/mmap.py`) and replies under
-      `mmap.write`, which is what we must read back. The prefixed form arrived in xpra **6.3**, below the 6.4
-      protocol we announce, so the pre-6.3 unprefixed spelling is not sent (it *is* still accepted inbound,
+      `mmap.write`, which is what we must read back. The prefixed form arrived in xpra **6.3**, below the 7.0
+      minimum we announce, so the pre-6.3 unprefixed spelling is not sent (it *is* still accepted inbound,
       since a backwards-compatible server duplicates its caps that way).
     - **The token exchange is the locality check.** There is no hostname comparison anywhere: each side writes
       a random token into the area and has the other read it back. A remote server simply fails to open the
@@ -650,6 +793,10 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     passes it the dialog's softbuffer `Context` and the collected username/password, and **calls `resumed` on it
     by hand**: winit only fires `resumed` once, back when the dialog was up.
 
+  With `--reconnect=yes`, a client whose connection was `lost` is replaced instead of ending the process
+  (`replace_client`/`connect_again`): `retry_delay` spaces 24 attempts over about 10 minutes, each made on a worker
+  thread that ends in `connect-result` like the dialog's. The windows are not kept, the server sends them again.
+
   `XpraClient::username`/`password` are `None` on the command-line path; when the dialog filled them in, the
   username overrides the environment's in `hello` and the password is the first source `process_challenge` tries.
 
@@ -683,7 +830,7 @@ of which exists on the wire — and send it to the UI thread through the usual `
 reason and exits. The decode thread just breaks out of its loop when its `mpsc` channel closes (UI thread gone) —
 a killed server used to abort here with `RecvError`.
 
-A shutdown we *chose* — the Windows tray's `Exit` item, or an interrupt caught by `client/signals.rs` — goes
+A shutdown we *chose* — the Windows tray's `Disconnect` item, or an interrupt caught by `client/signals.rs` — goes
 through `disconnect_and_quit`, which tells the server why (`["connection-close", reason]`, the packet formerly
 known as `disconnect`) and exits with `Ok`. The packet has to be written **before** `quit`, which sets
 `exit_code` and thereby turns `write_json` into a no-op. Nothing has to flush it: writes are synchronous
@@ -696,8 +843,8 @@ outgoing packets, since the event loop keeps delivering queued input events on i
 
 `src/exit_codes.rs` mirrors the subset of xpra's own `ExitCode` (`xpra/exit_codes.py`) that we can produce, so
 wrapper scripts see the same values as with the python client: `ConnectionFailed`(18) for anything that fails
-before there is a session (connect refused, ws handshake, garbage from a non-xpra peer, kicked out before
-`startup-complete`), `SslFailure`(16)/`SshFailure`(8) for those transports' setup, `ConnectionLost`(1) once the
+before there is a session (connect refused, no answer in 60 seconds, ws handshake, garbage from a non-xpra peer, kicked out before
+`startup-complete`), `SslFailure`(16)/`SshFailure`(8) for those transports' setup (for ssh, whenever it ends before `startup-complete`), `ConnectionLost`(1) once the
 session was up, `PacketFailure`(9) for an unparseable packet mid-session, `AuthenticationFailed`(28),
 `MmapTokenFailure`(10) for a shared-memory area the server wrote a wrong token into (see `client/mmap.rs`),
 `ArgumentMismatch`(34) for a bad command line, and `Ok`(0) for a plain server-sent `disconnect`. The
@@ -792,6 +939,14 @@ Pages site, since only `docs/` is published.
 
 ## Known repo quirks
 
+- **Every release binary ships a CycloneDX SBOM** (`xpra-<platform>.cdx.json`, attached to the release and
+  uploaded as the `sbom` artifact; `.github/workflows/release.yml`). Each build job runs `cargo cyclonedx` right
+  after building, in the same job, because it has to read the `Cargo.lock` that build resolved — it is
+  gitignored, so a later job could resolve differently. Separately, the builds that are *not* UPX-compressed
+  (macOS, Windows arm64) use `cargo auditable build` to embed the crate list in the binary too. Do not "unify"
+  the UPX ones (Linux x86_64/arm64, Windows x86_64) onto `cargo auditable`: UPX compresses the `.dep-v0` section
+  along with everything else, so no scanner can read it from a packed binary.
+
 - `build.rs` embeds the Windows resources: `assets/xpra.ico` (name id `1` — the executable's icon in Explorer,
   and what `tray.rs` loads back at runtime with `LoadImageW`) and `exe.manifest` (the per-monitor-V2 DPI
   manifest, which used to be carried in the repo unreferenced). It gates on `CARGO_CFG_TARGET_OS`, **not**
@@ -800,6 +955,11 @@ Pages site, since only `docs/` is published.
   `[build-dependencies]` — Cargo resolves target-specific build-deps against the host too. A failed resource
   compile only warns; `tray.rs` then falls back to `IDI_APPLICATION`. The manifest asks for the same DPI
   awareness winit sets programmatically (`become_dpi_aware`), so embedding it changes no behaviour.
+- **`turbojpeg`'s `require-simd` default feature is only on for x86, x86_64 and aarch64** (`Cargo.toml`, a
+  target-specific dependency entry that cargo unions with the plain one). It passes `-DREQUIRE_SIMD=ON` to the
+  vendored libjpeg-turbo build, which makes cmake fail outright on an architecture with no SIMD code (riscv64,
+  s390x, armel - the Debian trixie riscv64 build hit exactly that) instead of falling back to plain C. Keeping it
+  where SIMD exists means a release build with `nasm` missing still fails loudly rather than shipping a slow decoder.
 - **Do not enable `libwebp-sys`'s `sse41` / `avx2` features.** They look like free speed and are neither free nor
   speed. `libwebp-sys`' `build.rs` puts `-msse4.1`/`-mavx2` on the *whole* `cc::Build` — every vendored `.c` file,
   unlike libwebp's own CMake, which applies them per-file precisely so that the generic and SSE2 paths stay

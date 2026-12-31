@@ -159,10 +159,9 @@ pub fn confirm_pinentry(prog: &str, question: &str) -> Result<bool, String> {
             }
         }
         writeln!(stdin, "CONFIRM").map_err(|e| e.to_string())?;
-        // ERR is how pinentry answers "No" as well as a real failure, and neither accepts the key.
         let answer = read_status(&mut reader)?;
         let _ = writeln!(stdin, "BYE");
-        Ok(ok(&answer))
+        confirmed(answer)
     })();
 
     drop(stdin);
@@ -186,6 +185,19 @@ fn read_status<R: BufRead>(reader: &mut R) -> Result<String, String> {
 
 fn ok(line: &str) -> bool {
     line == "OK" || line.starts_with("OK ")
+}
+
+// The answer to CONFIRM. An ERR is "No" as well as a failure, such as having no terminal to ask on:
+// the low 16 bits of its number are GPG_ERR_CANCELED (99) or GPG_ERR_NOT_CONFIRMED (114) for a "No".
+fn confirmed(answer: String) -> Result<bool, String> {
+    if ok(&answer) {
+        return Ok(true);
+    }
+    let code = answer.strip_prefix("ERR ").and_then(|rest| rest.split(' ').next()?.parse::<u32>().ok());
+    match code.map(|code| code & 0xffff) {
+        Some(99 | 114) => Ok(false),
+        _ => Err(answer),
+    }
 }
 
 // Assuan percent-escaping for text we send (%, CR, LF must be escaped).
@@ -221,4 +233,20 @@ fn assuan_unescape(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_no_is_told_from_a_pinentry_that_could_not_ask() {
+        let confirmed = |answer: &str| confirmed(answer.to_string());
+        assert_eq!(confirmed("OK"), Ok(true));
+        assert_eq!(confirmed("ERR 83886179 Operation cancelled <Pinentry>"), Ok(false));
+        assert_eq!(confirmed("ERR 83886194 Not confirmed <Pinentry>"), Ok(false));
+        // "Inappropriate ioctl for device", which is what the terminal one says without a terminal
+        assert!(confirmed("ERR 83918950 Inappropriate ioctl for device <Pinentry>").is_err());
+        assert!(confirmed("what?").is_err());
+    }
 }

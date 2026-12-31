@@ -6,6 +6,10 @@ use std::fmt;
 use std::io;
 use std::rc::Rc;
 use std::collections::HashMap;
+#[cfg(windows)]
+use std::collections::HashSet;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::Arc;
 use std::sync::mpsc::{channel, Sender, Receiver};
 use std::thread;
@@ -20,17 +24,18 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy, OwnedDisplayHandle};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
+use winit::monitor::MonitorHandle;
 use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::window::{
     CursorGrabMode, CursorIcon, CustomCursor, Fullscreen, Icon, ResizeDirection, Window,
-    WindowId, WindowLevel,
+    UserAttentionType, WindowId, WindowLevel,
 };
 
 use xpra::exit_codes::ExitCode;
 use xpra::net::serde::VERSION_KEY_STR;
-use xpra::{MIN_PROTOCOL_VERSION, VERSION};
+use xpra::{CLIENT_VERSION, MIN_PROTOCOL_VERSION};
 use xpra::net::connection::Connection;
-use xpra::net::io::{write_packet, read_packet};
+use xpra::net::io::{write_packet, read_first_packet, read_packet};
 use xpra::net::serde::parse_packet;
 use xpra::net::packet::{
     Packet, yaml_bytes, yaml_hash, yaml_hash_bool, yaml_hash_str, yaml_hash_strings, yaml_i32,
@@ -38,6 +43,7 @@ use xpra::net::packet::{
 };
 use xpra::net::rand::secure_hex;
 use xpra::net::sha256::hmac_sha256_hex;
+use xpra::net::ssh;
 use super::auth_dialog::{AuthDialog, DialogAction};
 #[cfg(windows)]
 use super::audio::{
@@ -46,14 +52,20 @@ use super::audio::{
 };
 use super::clipboard::start_clipboard_loop;
 use super::draw_decoder;
+use super::keymap;
+use super::link::{self, Counted, Limits, Link, Pulse, Silence};
 use super::mmap::{self, MmapArea};
 use super::pinentry::{find_pinentry, spawn_pinentry};
+use super::dock;
 use super::remote_logging::LogSink;
+use super::scaling;
 #[cfg(windows)]
 use super::tray;
 #[cfg(windows)]
 use super::windows_audio::{AudioWorker, EnqueueError};
 use super::window::XpraWindow;
+#[cfg(target_os = "linux")]
+use super::x11_hints::{InitialHints, X11Hints};
 
 
 // The plain-text clipboard targets we handle, best first: what we claim the clipboard with, what
@@ -83,10 +95,6 @@ fn clipboard_data_text(data: &Yaml) -> Option<String> {
     None
 }
 
-// How often we send our own `ping` once the session is up. A few seconds keeps the server's view
-// of our latency fresh without being chatty; xpra's own client pings on a similar cadence.
-const PING_INTERVAL: Duration = Duration::from_secs(5);
-
 #[derive(Debug, Default, PartialEq)]
 struct WindowSizeConstraints {
     minimum: Option<(u32, u32)>,
@@ -103,6 +111,24 @@ struct WindowMetadataUpdate {
     iconic: Option<bool>,
     above: Option<bool>,
     below: Option<bool>,
+    attention_requested: Option<bool>,
+    skip_taskbar: Option<bool>,
+    skip_pager: Option<bool>,
+    sticky: Option<bool>,
+    shaded: Option<bool>,
+    // (instance, class), as in X11's `WM_CLASS`
+    class_instance: Option<(String, String)>,
+    window_type: Option<Vec<String>>,
+    // `Some(None)` is "unset", i.e. opaque
+    opacity: Option<Option<u32>>,
+    workspace: Option<u32>,
+    icon_title: Option<String>,
+    // xpra wids: the server never sends a 0 ("none"), it leaves the key out
+    transient_for: Option<u64>,
+    parent: Option<u64>,
+    modal: Option<bool>,
+    // offset from `parent`'s client area, in server pixels
+    relative_position: Option<(i32, i32)>,
     size_constraints: Option<WindowSizeConstraints>,
 }
 
@@ -116,6 +142,24 @@ impl WindowMetadataUpdate {
             iconic: metadata_bool(metadata, "iconic"),
             above: metadata_bool(metadata, "above"),
             below: metadata_bool(metadata, "below"),
+            attention_requested: metadata_bool(metadata, "attention-requested"),
+            skip_taskbar: metadata_bool(metadata, "skip-taskbar"),
+            skip_pager: metadata_bool(metadata, "skip-pager"),
+            sticky: metadata_bool(metadata, "sticky"),
+            shaded: metadata_bool(metadata, "shaded"),
+            class_instance: metadata_strings(metadata, "class-instance").and_then(|values| match values.as_slice() {
+                [instance, class, ..] if !class.is_empty() => Some((instance.clone(), class.clone())),
+                _ => None,
+            }),
+            window_type: metadata_strings(metadata, "window-type"),
+            opacity: metadata_cardinal(metadata, "opacity")
+                .map(|opacity| (opacity != u32::MAX).then_some(opacity)),
+            workspace: metadata_cardinal(metadata, "workspace"),
+            icon_title: metadata_str(metadata, "icon-title"),
+            transient_for: metadata_wid(metadata, "transient-for"),
+            parent: metadata_wid(metadata, "parent"),
+            modal: metadata_bool(metadata, "modal"),
+            relative_position: metadata_position(metadata, "relative-position"),
             size_constraints: metadata_hash(metadata, "size-constraints").map(|constraints| {
                 WindowSizeConstraints {
                     minimum: metadata_pair(constraints, "minimum-size"),
@@ -124,6 +168,20 @@ impl WindowMetadataUpdate {
                 }
             }),
         }
+    }
+}
+
+impl WindowMetadataUpdate {
+    // The flags that are nothing more than an X11 `_NET_WM_STATE_*` atom, by name (without the
+    // prefix): set before mapping at creation, through a client message afterwards.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn net_wm_states(&self) -> Vec<(&'static str, bool)> {
+        [
+            ("SKIP_TASKBAR", self.skip_taskbar),
+            ("SKIP_PAGER", self.skip_pager),
+            ("STICKY", self.sticky),
+            ("SHADED", self.shaded),
+        ].into_iter().filter_map(|(state, on)| Some((state, on?))).collect()
     }
 }
 
@@ -145,6 +203,33 @@ fn metadata_str(metadata: &Yaml, key: &str) -> Option<String> {
     }
 }
 
+fn metadata_strings(metadata: &Yaml, key: &str) -> Option<Vec<String>> {
+    let Yaml::Hash(hash) = metadata else {
+        return None;
+    };
+    let Some(Yaml::Array(values)) = hash.get(&Yaml::String(key.to_string())) else {
+        return None;
+    };
+    values.iter().map(|value| value.as_str().map(str::to_string)).collect()
+}
+
+// An X11 32-bit CARDINAL (`_NET_WM_WINDOW_OPACITY`, `_NET_WM_DESKTOP`), which an X11 server reads
+// as a C `long` and sign-extends: 0x80000000 arrives as 0xffffffff80000000, too big for a YAML
+// integer, so it comes back as a `Real` holding the digits. Only the low 32 bits mean anything,
+// whichever form it takes (xpra's own client masks `workspace` the same way) - which also turns
+// an "unset" -1 opacity into 0xffffffff, fully opaque, which is what unset means.
+fn metadata_cardinal(metadata: &Yaml, key: &str) -> Option<u32> {
+    let Yaml::Hash(hash) = metadata else {
+        return None;
+    };
+    let value = match hash.get(&Yaml::String(key.to_string()))? {
+        Yaml::Integer(value) => *value as u64,
+        Yaml::Real(digits) => digits.parse::<u64>().ok()?,
+        _ => return None,
+    };
+    Some(value as u32)
+}
+
 fn metadata_bool(metadata: &Yaml, key: &str) -> Option<bool> {
     let Yaml::Hash(hash) = metadata else {
         return None;
@@ -154,6 +239,45 @@ fn metadata_bool(metadata: &Yaml, key: &str) -> Option<bool> {
         Some(Yaml::Integer(value)) => Some(*value != 0),
         _ => None,
     }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn raw_window_handle(window: &Window) -> Option<RawWindowHandle> {
+    Some(window.window_handle().ok()?.as_raw())
+}
+
+// the X11 window id, or None when winit is running on Wayland
+#[cfg(target_os = "linux")]
+fn x11_window(window: &Window) -> Option<u32> {
+    match raw_window_handle(window)? {
+        RawWindowHandle::Xlib(handle) => u32::try_from(handle.window).ok(),
+        RawWindowHandle::Xcb(handle) => Some(handle.window.get()),
+        _ => None,
+    }
+}
+
+fn metadata_wid(metadata: &Yaml, key: &str) -> Option<u64> {
+    let Yaml::Hash(hash) = metadata else {
+        return None;
+    };
+    match hash.get(&Yaml::String(key.to_string())) {
+        Some(Yaml::Integer(value)) if *value > 0 => Some(*value as u64),
+        _ => None,
+    }
+}
+
+// a signed pair, unlike `metadata_pair`'s sizes: a popup can open above or left of its parent
+fn metadata_position(metadata: &Yaml, key: &str) -> Option<(i32, i32)> {
+    let Yaml::Hash(hash) = metadata else {
+        return None;
+    };
+    let Some(Yaml::Array(values)) = hash.get(&Yaml::String(key.to_string())) else {
+        return None;
+    };
+    let [Yaml::Integer(x), Yaml::Integer(y), ..] = values.as_slice() else {
+        return None;
+    };
+    Some((i32::try_from(*x).ok()?, i32::try_from(*y).ok()?))
 }
 
 fn metadata_pair(metadata: &Yaml, key: &str) -> Option<(u32, u32)> {
@@ -181,8 +305,9 @@ fn metadata_pair(metadata: &Yaml, key: &str) -> Option<(u32, u32)> {
 pub struct MonitorInfo {
     pub name: String,
     pub primary: bool,
-    // x, y, width, height in *physical* pixels. x/y may be negative: a monitor placed left of or
-    // above the primary one has negative coordinates on Windows.
+    // x, y, width, height in *server* pixels: physical ones divided by the session's scale factor
+    // (client/scaling.rs). x/y may be negative: a monitor placed left of or above the primary one
+    // has negative coordinates on Windows.
     pub geometry: (i32, i32, u32, u32),
     // milli-hertz - so a 60Hz panel is 60000, not 60 - which is the unit xpra's monitor definitions
     // use ("value is pre-multiplied by 1000", `get_client_refresh_rate` in xpra
@@ -195,14 +320,15 @@ pub struct MonitorInfo {
 //
 // Two attributes of xpra's monitor definitions are deliberately never filled in. `width-mm`/
 // `height-mm`: winit exposes no physical dimensions, and inventing them from an assumed DPI would
-// feed the server's DPI heuristics a fabricated number. `scale-factor`: xpra's own client reports
-// GDK's *logical* geometry alongside an integer scale, whereas everything here - these geometries,
-// `desktop_size`, and every window rectangle this client handles - is in physical pixels, so a
-// scale factor would only invite the server to apply it twice.
+// feed the server's DPI heuristics a fabricated number. `scale-factor`: these geometries - like
+// `desktop_size` and every window rectangle this client handles - are already in the session's
+// logical pixels (client/scaling.rs), which is what the server lays windows out in; it has no use
+// for the factor, and xpra's own client, which reports GDK's logical geometry, sends it only as
+// information.
 //
 // The list can legitimately come back empty (some Wayland compositors, a headless X11 display), and
 // `primary` is always false on Wayland, where winit's `primary_monitor` returns nothing by design.
-fn local_monitors(event_loop: &ActiveEventLoop) -> Vec<MonitorInfo> {
+fn local_monitors(event_loop: &ActiveEventLoop, scale: f64) -> Vec<MonitorInfo> {
     let primary = event_loop.primary_monitor();
     let mut monitors = Vec::new();
     for monitor in event_loop.available_monitors() {
@@ -212,17 +338,31 @@ fn local_monitors(event_loop: &ActiveEventLoop) -> Vec<MonitorInfo> {
             // bounding box below.
             continue;
         }
-        let position = monitor.position();
         monitors.push(MonitorInfo {
             // xpra generates a name from the index when we send none, but winit's is better when
             // there is one (the connector name on X11/Wayland, the device name on Windows).
             name: monitor.name().unwrap_or_default(),
             primary: Some(&monitor) == primary.as_ref(),
-            geometry: (position.x, position.y, size.width, size.height),
+            geometry: monitor_geometry(&monitor, scale),
             refresh_rate_millihertz: monitor.refresh_rate_millihertz(),
         });
     }
     monitors
+}
+
+// A monitor's rectangle in server pixels.
+fn monitor_geometry(monitor: &MonitorHandle, scale: f64) -> (i32, i32, u32, u32) {
+    let (position, size) = (monitor.position(), monitor.size());
+    (scaling::to_server(position.x, scale), scaling::to_server(position.y, scale),
+     scaling::to_server_size(size.width, scale), scaling::to_server_size(size.height, scale))
+}
+
+// The scale factor the session runs at (client/scaling.rs): the primary monitor's - or, where
+// there is no such thing (Wayland), the first one's - unless `XPRA_DESKTOP_SCALING` says otherwise.
+fn display_scale(event_loop: &ActiveEventLoop) -> f64 {
+    let monitor = event_loop.primary_monitor().or_else(|| event_loop.available_monitors().next());
+    let setting = std::env::var(scaling::ENV).ok();
+    scaling::session_scale(setting.as_deref(), monitor.map(|m| m.scale_factor()))
 }
 
 // The monitor-relative form of an absolute point, as xpra's `MonitorLayout.relative_position`
@@ -281,6 +421,29 @@ fn total_display_size(monitors: &[MonitorInfo]) -> Option<(u32, u32)> {
 }
 
 
+// The origin of the local monitor layout: the top-left corner of the bounding box every monitor
+// lives in. It is negative on an axis whenever a monitor sits left of or above the primary one -
+// on Windows the secondary display to the left of the primary starts at a negative x.
+//
+// This is the offset between the server's coordinate space and ours. We send the monitor
+// geometries with their raw origin (see `local_monitors`), and the server rebases the layout to a
+// non-negative one before mirroring it (`normalized_monitors`, xpra util/screen.py); every
+// position it then sends back is phrased in that rebased space. Adding this origin back undoes
+// the rebase.
+fn layout_origin(monitors: &[MonitorInfo]) -> (i32, i32) {
+    let mut origin: Option<(i32, i32)> = None;
+    for monitor in monitors {
+        let (x, y, _, _) = monitor.geometry;
+        origin = Some(match origin {
+            None => (x, y),
+            Some((ox, oy)) => (ox.min(x), oy.min(y)),
+        });
+    }
+    // no monitors means nothing was sent in `hello` either, so the server has no layout to rebase
+    origin.unwrap_or((0, 0))
+}
+
+
 pub struct XpraClient {
     pub hello_sent: bool,
     pub server_version: String,
@@ -315,6 +478,18 @@ pub struct XpraClient {
     // usable monitor, in which case we send no size at all rather than a bogus one.
     pub monitors: Vec<MonitorInfo>,
     pub desktop_size: Option<(u32, u32)>,
+    // the keyboard layout to ask the server for, or `None` to leave the one it already has alone
+    // (see client/keymap.rs). Detected once and kept, since both the hello and the
+    // `keyboard-config` packet that follows it have to agree - and on the authentication path the
+    // hello is built twice.
+    pub keyboard_layout: Option<String>,
+    // physical pixels per server pixel, for the whole session (client/scaling.rs). Measured with
+    // the monitors, and 1 until then.
+    pub scale: f64,
+    // keysym -> the X11 modifier it is bound to on the server ("Super_L" -> "mod4"), read out of
+    // the server's hello - see `parse_modifier_keysyms`. Empty until then, and empty for a server
+    // that sends neither map, which is what the fallbacks in `get_modifier_state` are for.
+    pub modifier_names: HashMap<String, String>,
     // the window whose pointer is currently grabbed at the server's request. The grab is applied
     // through winit and must be explicitly released on pointer-ungrab or before that window is
     // destroyed.
@@ -322,6 +497,11 @@ pub struct XpraClient {
     // the in-app password prompt shown when a server sends a `challenge` and no pinentry is
     // available (see process_challenge); `None` when we are not prompting.
     pub auth_dialog: Option<AuthDialog>,
+    // whether the Dock shows us (macOS, client/dock.rs); `None` until first decided
+    dock_visible: Option<bool>,
+    // the X11 connection for the hints winit cannot set (client/x11_hints.rs), opened on first use
+    #[cfg(target_os = "linux")]
+    x11_hints: std::cell::OnceCell<Option<X11Hints>>,
     // the server salt from the challenge we are currently answering, held while an interactive
     // prompt (pinentry worker or the dialog) is collecting the password. `None` when not
     // authenticating. Only `hmac+sha256` is advertised/handled, so this salt is all we need.
@@ -330,6 +510,24 @@ pub struct XpraClient {
     // write): it holds the code we'll exit the process with, and stops us from writing to (and
     // complaining about) a dead connection while the event loop winds down.
     pub exit_code: Option<ExitCode>,
+    // what this connection's threads share about it (client/link.rs)
+    link: Arc<Link>,
+    // how long to wait for the server, and since when: `--timeout` includes the time that
+    // connecting took
+    pub limits: Limits,
+    pub since: Instant,
+    // a write has failed: nothing more is sent, while the reader thread gets to what the server
+    // may have said last
+    write_failed: bool,
+    // the server has stopped answering our pings, for now
+    silent: bool,
+    // `--reconnect`: a lost connection sets `lost`, for `App` (main.rs) to make another one,
+    // instead of ending the client. `attempt` is 0 on the first connection.
+    pub reconnect: bool,
+    pub attempt: u32,
+    pub lost: bool,
+    // the server's `--session-name`, if it has one
+    pub session_name: String,
     // shared with the global logger (see remote_logging.rs): we drop our `EventLoopProxy` into it
     // once the server's hello confirms it accepts client logs, which switches on forwarding of
     // info-and-above records to the server as `logging` packets. Empty otherwise.
@@ -344,9 +542,8 @@ pub struct XpraClient {
     // the last plain-text value synced in either direction, used to break the copy<->paste feedback
     // loop: a value we just wrote locally is not re-sent to the server, and vice-versa.
     pub last_clipboard: String,
-    // the connection string as the user typed it, kept to name the session in the system tray's
-    // tooltip and menu header. Only read on Windows, which is the only platform with a tray.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    // the connection string as the user typed it: names the session in the system tray, and is
+    // connected to again with `--reconnect`.
     pub target: String,
     // credentials collected by the connection dialog (see connect_dialog.rs), when the client was
     // started without a target on the command line. `username` overrides the one we would otherwise
@@ -359,7 +556,7 @@ pub struct XpraClient {
     // the server's reply; the decode thread holds the other `Arc`. `None` when mmap is switched
     // off, unsupported, or could not be set up.
     pub mmap: Option<Arc<MmapArea>>,
-    // the Windows notification-area icon and its "Exit" menu (see tray.rs), created in `resumed`
+    // the Windows notification-area icon and its "Disconnect" menu (see tray.rs), created in `resumed`
     // and removed when this client is dropped. `None` if the tray could not be created, which is
     // not fatal - the client just has no tray.
     #[cfg(windows)]
@@ -396,6 +593,21 @@ pub(crate) fn client_packet(packet_type: &str, message: &str) -> Packet {
 // timeout other than the idle one.
 fn disconnect_is_an_error(reason: &str) -> bool {
     reason.contains("error") || (reason.contains("timeout") && reason != "idle timeout")
+}
+
+// Remember the `resize_counter` trailing a `window-move-resize` (field 6) or `window-resized`
+// (field 4), for `send_window_configure` to echo. The field is optional - the legacy
+// `configure-override-redirect` has none, and indexing past the end of a packet panics - and a
+// 7.x server always sends 0; neither may reset the counter we already have (see
+// `XpraWindow::resize_counter` for why it must not drop to 0).
+// Set before the move/resize is requested, so the `Moved`/`Resized` it causes reports it.
+fn update_resize_counter(window: &mut XpraWindow, packet: &Packet, index: u8) {
+    if packet.len() > index as usize {
+        let counter = packet.get_u64(index);
+        if counter > 0 {
+            window.resize_counter = counter;
+        }
+    }
 }
 
 // Read one `mmap` draw packet: instead of pixel data it carries (offset, length) pairs into the
@@ -436,12 +648,13 @@ fn read_mmap_pixels(packet: &Packet, area: &MmapArea, options: Option<&Yaml>,
     area.read_image(chunks, w, h, rowstride)
 }
 
+const CLOSED: &str = "connection closed by the server";
+
 fn connection_error(e: &io::Error) -> String {
     match e.kind() {
         // what a killed server looks like: the socket closed mid-packet (or between packets),
         // and "failed to fill whole buffer" is not a helpful thing to show the user.
-        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset =>
-            "connection closed by the server".to_string(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => CLOSED.to_string(),
         _ => e.to_string(),
     }
 }
@@ -501,6 +714,47 @@ fn server_encodings(caps: &Yaml) -> Vec<String> {
     if core.is_empty() { yaml_hash_strings(encodings, "") } else { core }
 }
 
+// The server's modifier map, flattened to keysym -> modifier name ("Super_L" -> "mod4"). It comes
+// in the hello under either of two keys (xpra server/source/keyboard.py `get_caps`), which carry
+// the same thing in different shapes, so both are accepted:
+//   `modifiers-keynames`  {"mod4": ["Super_L", "Super_R"]}               (its `keynames_for_mod`)
+//   `modifier_keycodes`   {"mod4": [[115, "Super_L"], [116, "Super_R"]]} (client keycodes)
+// Only the keysyms are wanted, and a pair is walked for its string half rather than indexed:
+// xpra builds those pairs as both (keycode, keysym) and (keysym, level)
+// (`compute_client_modifier_keycodes`). A server with no X11 keyboard configuration sends
+// neither key, which leaves the map empty and the conventional names in `get_modifier_state`
+// standing.
+fn parse_modifier_keysyms(hello: &Yaml) -> HashMap<String, String> {
+    let mut names: HashMap<String, String> = HashMap::new();
+    for key in ["modifiers-keynames", "modifier_keycodes"] {
+        let Some(Yaml::Hash(entries)) = yaml_hash(hello, key) else {
+            continue;
+        };
+        for (modifier, keysyms) in entries {
+            let (Yaml::String(modifier), Yaml::Array(keysyms)) = (modifier, keysyms) else {
+                continue;
+            };
+            for keysym in keysyms {
+                match keysym {
+                    Yaml::String(keysym) => {
+                        names.insert(keysym.clone(), modifier.clone());
+                    },
+                    Yaml::Array(pair) => for item in pair {
+                        if let Yaml::String(keysym) = item {
+                            names.insert(keysym.clone(), modifier.clone());
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        if !names.is_empty() {
+            break;
+        }
+    }
+    names
+}
+
 impl fmt::Debug for XpraClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("XpraClient")
@@ -540,10 +794,25 @@ impl XpraClient {
             current_cursor: None,
             monitors: Vec::new(),
             desktop_size: None,
+            keyboard_layout: keymap::local_layout(),
+            scale: 1.0,
+            modifier_names: HashMap::new(),
             pointer_grabbed: None,
             auth_dialog: None,
+            dock_visible: None,
+            #[cfg(target_os = "linux")]
+            x11_hints: std::cell::OnceCell::new(),
             pending_challenge: None,
             exit_code: None,
+            link: Arc::default(),
+            limits: Limits::default(),
+            since: Instant::now(),
+            write_failed: false,
+            silent: false,
+            reconnect: false,
+            attempt: 0,
+            lost: false,
+            session_name: String::new(),
             log_sink,
             clipboard: None,
             clipboard_enabled: false,
@@ -565,7 +834,7 @@ impl XpraClient {
         }
     }
 
-    // Leave the session for a local reason (the tray's "Exit" item, an interrupt): tell the
+    // Leave the session for a local reason (the tray's "Disconnect" item, an interrupt): tell the
     // server why - the way xpra's own client does, `disconnect` having become `connection-close` -
     // and then stop. The packet has to go out *before* quit(), which sets exit_code and thereby
     // turns write_json into a no-op.
@@ -582,11 +851,67 @@ impl XpraClient {
         event_loop.exit();
     }
 
-    // losing the connection before the session is up means we never had a usable server
-    // (wrong port, not an xpra server, rejected before `startup-complete`, ...), which xpra
-    // reports as `CONNECTION_FAILED` rather than `CONNECTION_LOST`.
-    fn connection_lost_code(&self) -> ExitCode {
-        if self.startup_complete { ExitCode::ConnectionLost } else { ExitCode::ConnectionFailed }
+    // What to exit with, and why, once the connection has failed with this error. Losing it
+    // before the session is up means we never had a usable server (wrong port, not an xpra
+    // server, rejected before `startup-complete`, ...), which xpra reports as `CONNECTION_FAILED`
+    // rather than `CONNECTION_LOST` - or as `SSH_FAILURE`, when it is ssh that failed.
+    // All the stream itself can tell is that it closed: our own reason for closing it, or the
+    // status ssh ended with, says more.
+    fn why_lost(&mut self, error: String) -> (ExitCode, String) {
+        let mut exit_code = if self.startup_complete || self.attempt > 0 {
+            ExitCode::ConnectionLost
+        } else {
+            ExitCode::ConnectionFailed
+        };
+        self.lost = self.reconnect && (self.startup_complete || self.attempt > 0);
+        if let Some(verdict) = self.link.verdict() {
+            return (exit_code, verdict);
+        }
+        let Connection::Ssh(ssh) = &self.stream else {
+            return (exit_code, error);
+        };
+        let Some(status) = ssh.exit_status() else {
+            return (exit_code, error);
+        };
+        if !status.success() && exit_code == ExitCode::ConnectionFailed {
+            exit_code = ExitCode::SshFailure;
+        }
+        // ssh got there, and the remote xpra found no session: there is nothing to go back to
+        if ssh.is_remote_failure(status) {
+            self.lost = false;
+        }
+        let ended = match status.code() {
+            Some(code) => format!("ssh exited with status {code}"),
+            None => format!("ssh ended: {status}"),
+        };
+        (exit_code, if error == CLOSED { ended } else { format!("{ended}, {error}") })
+    }
+
+    // The end of this connection, though not of the client: `App` is about to make another one.
+    pub fn hang_up(&mut self) {
+        self.link.close();
+        *self.log_sink.lock().unwrap() = None;
+        // the decode thread stays, and the next session may well use the same window ids
+        #[cfg(windows)]
+        for wid in self.windows.keys() {
+            let mut packet = client_packet("window-destroy", "");
+            packet.main[1] = Yaml::Integer(*wid as i64);
+            let _ = self.decode_sender.send(packet);
+        }
+        self.stream.abort();
+    }
+
+    // The end of the client. The windows and the tray icon go first, since ssh is given a moment
+    // to deliver our goodbye.
+    pub fn close(self) {
+        self.link.close();
+        let stream = {
+            let client = self;
+            client.stream
+        };
+        if let Connection::Ssh(ssh) = stream {
+            ssh.finish();
+        }
     }
 
     // Send our `hello`. `reply` is `Some((challenge_response, client_salt))` on the second hello,
@@ -613,6 +938,9 @@ impl XpraClient {
             // read server-side as hello["encoding"]["window-icon"]; without it the server
             // sends no "window-icon" packets at all (it only ships icons as png).
             "window-icon": ["png"],
+            // milliseconds: once a window stops changing, the server replaces its last lossy picture
+            // with a lossless one, and never does if we leave this out (xpra server/source/encoding.py).
+            "auto_refresh_delay": 150,
         });
         #[cfg(windows)]
         {
@@ -649,6 +977,12 @@ impl XpraClient {
             // we have no way to resize the local display, so the server's notifications that *its*
             // root window changed size (the legacy `desktop_size` packet) are of no use to us.
             "resize-events": false,
+            // every position we send carries a `{index, position}` monitor descriptor (see
+            // `monitor_descriptor`). The server reads this flag from the display caps - not the
+            // top level - and without it a `sharing=combine` server cannot map our positions onto
+            // the area it gives us, so it gives us none and we see the whole display instead
+            // (`get_client_monitor_layouts`, xpra x11/subsystem/display.py).
+            "monitor-relative": true,
         });
         // the total size of the local display area, which the server logs as "client total display
         // size" and - on a seamless server that can resize its virtual screen - adopts as the size
@@ -688,7 +1022,7 @@ impl XpraClient {
             display_caps["monitors"] = monitors;
         }
         let mut packet = json!(["hello", {
-            "version": VERSION,
+            "version": CLIENT_VERSION,
             // the oldest server we can talk to: everything below sends the post-6.5 capability
             // spellings only, so a server older than this has no chance of understanding us and
             // is better off saying so (`protocol_compat_check`, xpra util/version.py) than
@@ -748,7 +1082,12 @@ impl XpraClient {
             "metadata": {
                 "supported": [
                     "title", "size-constraints", "fullscreen", "maximized", "iconic",
-                    "decorations", "above", "below", "override-redirect",
+                    "decorations", "above", "below", "attention-requested",
+                    "transient-for", "parent", "relative-position", "modal",
+                    "skip-taskbar", "skip-pager", "class-instance",
+                    "window-type", "sticky", "opacity", "shaded",
+                    "workspace", "icon-title",
+                    "override-redirect",
                 ],
             },
             // desktop notifications: shown as balloons on the system tray icon on Windows,
@@ -799,10 +1138,21 @@ impl XpraClient {
         // Offer the shared memory area for the server to write pixels into (see mmap.rs). The
         // prefix is from *our* point of view: our "read" area is the server's write area, which is
         // how it looks the capability up (`tdcaps.dictget("read")`, xpra server/source/mmap.py).
-        // Prefixed only: the read/write split landed in xpra 6.3, below the 6.4 protocol we
+        // Prefixed only: the read/write split landed in xpra 6.3, below the 7.0 minimum we
         // announce, so the unprefixed legacy form would be dead weight.
         if let Some(area) = &self.mmap {
             packet[1]["mmap"] = json!({ "read": area.caps() });
+        }
+        // The keyboard layout itself is *not* sent here: it goes in the `keyboard-config` packet
+        // once the handshake is over (see `process_hello`), which is how modern xpra wants
+        // subsystem state synchronised rather than overloading the hello (Xpra-org/xpra#4557).
+        // All the hello does is ask the server to wait for it - `keymap.delay` is what makes
+        // `parse_hello_ui_keyboard` skip its own `set_keymap(ss)` (xpra
+        // server/subsystem/keyboard.py), the same `DELAY_KEYBOARD_DATA` path xpra's own client
+        // takes. Claimed only when we actually have a layout to send: once the server is waiting,
+        // the packet has to follow or the keymap is never configured at all.
+        if self.keyboard_layout.is_some() {
+            packet[1]["keymap"] = json!({ "delay": true });
         }
         // Audio probing happened before this hello was built. Advertise only the asynchronous
         // request here; the decoder list is sent later in `audio-capabilities`.
@@ -824,6 +1174,22 @@ impl XpraClient {
     // why the server needs it). `None` when the point is on no known monitor, in which case the
     // caller leaves the key out and the server keeps using the absolute coordinates it was sent
     // alongside.
+    // Turn a window origin the server sent us into a local desktop position.
+    //
+    // The outgoing direction is already unambiguous - every position we send carries a
+    // `{index, position}` monitor descriptor the server resolves against its own normalized copy
+    // of the layout - but the incoming one has no such descriptor: the server states a window's
+    // position as plain coordinates in its rebased space. With a monitor left of the primary one
+    // the two spaces are a whole screen apart, so applying them verbatim puts the window on the
+    // wrong monitor - and, since we report the placement back and the server rebases it again,
+    // each round trip moves it another screen along until it leaves the desktop entirely.
+    //
+    // Only origins are affected; sizes are the same in both spaces.
+    fn server_to_local(&self, x: i32, y: i32) -> (i32, i32) {
+        let (ox, oy) = layout_origin(&self.monitors);
+        (x.saturating_add(ox), y.saturating_add(oy))
+    }
+
     fn monitor_descriptor(&self, x: i32, y: i32) -> Option<Value> {
         let (index, mx, my) = monitor_relative_position(&self.monitors, x, y)?;
         Some(json!({ "index": index, "position": [mx, my] }))
@@ -850,8 +1216,7 @@ impl XpraClient {
                 // winit hands back a fresh `MonitorHandle`, so match it to the list we sent in
                 // `hello` by geometry - two monitors cannot share a rectangle, and it is the only
                 // attribute both sides are guaranteed to agree on (a name can be missing).
-                let (position, size) = (monitor.position(), monitor.size());
-                let geometry = (position.x, position.y, size.width, size.height);
+                let geometry = monitor_geometry(&monitor, self.scale);
                 self.monitors.iter().position(|m| m.geometry == geometry)
             });
         match current {
@@ -894,12 +1259,12 @@ impl XpraClient {
     // defaults each key - xpra server/subsystem/keyboard.py do_process_keyboard_event). We fill in
     // the same five keys xpra's own clients send; `keyval` stays 0 because we derive the keyname
     // from winit rather than from an X11 keysym.
-    fn send_key_event(&mut self, wid: u64, keycode: u32, keyname: &str, keystr: &str, pressed: bool) {
+    fn send_key_event(&mut self, wid: u64, keycode: u32, keyname: &str, keystr: &str, keyval: u32, pressed: bool) {
         let modifiers = self.get_modifier_state();
         let group = 0;
         let packet = json!(["keyboard-event", wid, keyname, pressed, {
             "modifiers": modifiers,
-            "keyval": 0,
+            "keyval": keyval,
             "string": keystr,
             "keycode": keycode,
             "group": group,
@@ -909,6 +1274,9 @@ impl XpraClient {
 
     fn get_modifier_state(&self) -> Vec<String> {
         let mut modifiers: Vec<String> = Vec::new();
+        // "shift" and "control" are modifier names in their own right, the same on every keymap.
+        // Alt and Super are the ones that are only bound to a *numbered* modifier by convention,
+        // so those two are looked up in the map the server sent us (`modifier_for`).
         if self.modifiers.shift_key() {
             modifiers.push("shift".to_string());
         }
@@ -916,9 +1284,27 @@ impl XpraClient {
             modifiers.push("control".to_string());
         }
         if self.modifiers.alt_key() {
-            modifiers.push("mod1".to_string());
+            modifiers.push(self.modifier_for(&["Alt_L", "Alt_R", "Meta_L", "Meta_R"], "mod1"));
+        }
+        if self.modifiers.super_key() {
+            modifiers.push(self.modifier_for(&["Super_L", "Super_R"], "mod4"));
         }
         modifiers
+    }
+
+    // The X11 modifier one of these keysyms is bound to on the server, or `fallback` when the
+    // server told us nothing. The name matters because it is what the server turns back into a
+    // key to press (`keynames_for_mod`, used by `make_keymask_match` in xpra
+    // x11/server/keyboard_config.py), so a guess presses whatever else happens to sit on that
+    // modifier. The conventional mod1=Alt / mod4=Super holds on a normal desktop keymap, but not
+    // when the server has fallen back to its own defaults - `DEFAULT_MODIFIER_MEANINGS` (xpra
+    // keyboard/mask.py) puts Super on mod3 and leaves mod4 to Hyper, which is what this client
+    // gets today since it sends the server no keycodes to work from.
+    fn modifier_for(&self, keysyms: &[&str], fallback: &str) -> String {
+        keysyms.iter()
+            .find_map(|keysym| self.modifier_names.get(*keysym))
+            .cloned()
+            .unwrap_or_else(|| fallback.to_string())
     }
 
     // `window-map` stayed positional, so the monitor descriptor is an *optional trailing field*
@@ -945,10 +1331,20 @@ impl XpraClient {
     // geometry to report and, when we can place its origin on a local monitor, the monitor-relative
     // form of that origin - omitting "state"/"properties" is the same as the empty dicts the old
     // packet had to carry.
+    // `resize-counter` echoes the last counter the server sent for this window (see
+    // `update_resize_counter`), which is how it tells a configure sent *before* we received its
+    // latest `window-move-resize` / `window-resized`: such a geometry is ignored rather than
+    // applied, since it would undo the application's own move or resize (`is_stale_configure`,
+    // xpra server/source/window.py). Harmless on a 7.x server, which reads the key
+    // (`client_configure_window`) but never increments its own counter past 0, so it never finds
+    // one stale either.
     fn send_window_configure(&mut self, wid: u64, x: i32, y: i32, w: u32, h: u32) {
         let mut config = json!({ "geometry": [x, y, w, h] });
         if let Some(monitor) = self.window_monitor_descriptor(wid, x, y) {
             config["monitor"] = monitor;
+        }
+        if let Some(window) = self.windows.get(&wid) {
+            config["resize-counter"] = json!(window.resize_counter);
         }
         let packet = json!(["window-configure", wid, config]);
         self.write_json(packet);
@@ -1051,28 +1447,48 @@ impl XpraClient {
     fn write_json(&mut self, packet: Value) {
         // once we're on the way out, drop outgoing packets instead of failing on every one:
         // the event loop is winding down but still delivers queued input events.
-        if self.exit_code.is_some() {
+        if self.exit_code.is_some() || self.write_failed {
             return;
         }
         let packet_str = packet.to_string();
         let packet_data = packet_str.as_bytes();
         if let Err(e) = write_packet(&mut self.stream, packet_data) {
             // the server went away mid-write (broken pipe / reset): shut down cleanly rather
-            // than panicking. The reader thread may not have noticed yet, so tell the UI thread
-            // ourselves - `user_event` is the only place that can reach the `ActiveEventLoop`.
-            error!("failed to send packet to the server: {}", e);
-            self.exit_code = Some(self.connection_lost_code());
-            let _ = self.proxy.send_event(client_packet("connection-lost", &e.to_string()));
+            // than panicking. The reader thread is about to notice too, and it may have the
+            // server's reason yet to read - a `disconnect` is not a lost connection - so this
+            // only steps in if it does not. `user_event` is the only place that can reach the
+            // `ActiveEventLoop`, hence the packet.
+            debug!("failed to send packet to the server: {}", e);
+            self.write_failed = true;
+            let (proxy, link) = (self.proxy.clone(), self.link.clone());
+            let error = connection_error(&e);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(1));
+                if !link.is_closed() {
+                    let _ = proxy.send_event(client_packet("connection-lost", &error));
+                }
+            });
         }
     }
 
 
     pub fn start_read_loop(&mut self) {
         let proxy = self.proxy.clone();
-        let mut stream = self.stream.try_clone().unwrap();
+        let link = self.link.clone();
+        let mut stream = Counted { stream: self.stream.try_clone().unwrap(), link: link.clone() };
+        // the remote login scripts can print something ahead of the packets
+        let mut skip_text = matches!(self.stream, Connection::Ssh(_));
         thread::Builder::new().name("reader".to_string()).spawn(move || loop {
             let t0 = Instant::now();
-            let raw = match read_packet(&mut stream) {
+            let result = if std::mem::take(&mut skip_text) {
+                read_first_packet(&mut stream)
+            } else {
+                read_packet(&mut stream)
+            };
+            if link.is_closed() {
+                break;
+            }
+            let raw = match result {
                 Ok(raw) => raw,
                 Err(e) => {
                     // the server closed the connection (or died): hand the reason to the UI
@@ -1082,6 +1498,7 @@ impl XpraClient {
                     break;
                 }
             };
+            link.set_answered();
             let read_elapsed = t0.elapsed();
             // payload + out-of-band chunks: with `chunks` enabled the bulk of a draw packet
             // (the pixel data) arrives as a chunk rather than in the payload.
@@ -1109,10 +1526,27 @@ impl XpraClient {
     // The thread ends by itself once the event loop is gone (send_event then errors). Started at
     // startup-complete so we never ping before the session is up, and only when the server's
     // hello advertised the ping subsystem (`server_ping`).
+    // It also watches for a server that no longer answers them (see client/link.rs).
     fn start_ping_loop(&self) {
         let proxy = self.proxy.clone();
+        let link = self.link.clone();
+        let stream = self.stream.try_clone().unwrap();
+        let limits = self.limits;
+        let mut silence = Silence::new(limits.dead_pings);
         thread::Builder::new().name("ping".to_string()).spawn(move || loop {
-            thread::sleep(PING_INTERVAL);
+            thread::sleep(limits.ping);
+            if link.is_closed() {
+                break;
+            }
+            match silence.check(link.reads()) {
+                Pulse::Steady => {}
+                Pulse::Silent => { let _ = proxy.send_event(client_packet("server-silent", "yes")); }
+                Pulse::Back => { let _ = proxy.send_event(client_packet("server-silent", "no")); }
+                Pulse::Dead => {
+                    link.give_up(&stream, link::no_answer(limits.answer));
+                    break;
+                }
+            }
             if proxy.send_event(client_packet("send-ping", "")).is_err() {
                 break;
             }
@@ -1264,6 +1698,9 @@ impl XpraClient {
                         debug!("not sending pings: the server does not want them");
                     }
                 }
+                // every window the session already had has been sent by now: an empty one
+                // leaves nothing for a Dock icon to show
+                self.update_dock();
             }
             // `window-create` is what xpra 6.5 renamed `new-window` to; the fields are
             // unchanged. It also *replaces* `new-override-redirect`, which a server running with
@@ -1273,6 +1710,7 @@ impl XpraClient {
             "new-window" | "window-create" => self.process_new_common(event_loop, &p, false),
             "new-override-redirect" => self.process_new_common(event_loop, &p, true),
             "window-move-resize" => self.process_window_move_resize(&p),
+            "window-resized" => self.process_window_resized(&p),
             // a modern server sends `window-move-resize` for these too, so the legacy name is
             // all this arm adds:
             "configure-override-redirect" => self.process_window_move_resize(&p),
@@ -1331,6 +1769,20 @@ impl XpraClient {
             // our own periodic ping, fired by the ping timer thread (start_ping_loop); "send-ping"
             // is a client-side packet type like "draw-decoded", not something on the wire.
             "send-ping" => self.send_ping(),
+            // ["server-silent", "yes" | "no"]: from that same thread, when the server stops
+            // answering and when it starts again.
+            "server-silent" => {
+                self.silent = p.get_str(1) == "yes";
+                if self.silent {
+                    warn!("the server is not responding");
+                } else {
+                    info!("the server is responding again");
+                }
+                for window in self.windows.values_mut() {
+                    window.set_responding(!self.silent);
+                }
+                self.update_tray();
+            }
             // one of our own log records, handed here by the remote logger (remote_logging.rs) to
             // be turned into a wire `logging` packet; "send-log" is client-side only, like above.
             "send-log" => self.send_log(p.get_i64(1), p.get_str(2)),
@@ -1369,11 +1821,11 @@ impl XpraClient {
             "clipboard-contents-none" => debug!("clipboard-contents-none"),
             "clipboard-pending-requests" => {} // server-side request count; nothing to render
             "clipboard-changed" => self.process_clipboard_changed(&p),
-            // ["tray-exit"]: the "Exit" item of the Windows system tray menu (see tray.rs). A
-            // client-side packet type like "send-ping": the tray's window procedure runs on the UI
+            // ["tray-exit"]: the "Disconnect" item of the Windows system tray menu, or another
+            // process's `--disconnect` (see tray.rs). A client-side packet type like "send-ping": the tray's window procedure runs on the UI
             // thread but has no `ActiveEventLoop`, so it posts this and the quit happens here.
             "tray-exit" => {
-                info!("exit requested from the system tray");
+                info!("asked to disconnect");
                 self.disconnect_and_quit(event_loop, "client exit");
             }
             // ["interrupt", name]: a signal (or a Windows console control event) caught by
@@ -1385,13 +1837,16 @@ impl XpraClient {
             }
             "disconnect" | "connection-close" => self.process_disconnect(event_loop, &p),
             "connection-lost" => {
-                // synthesized locally (see `client_packet`): the write path has already logged
-                // the error that got it here, so only log if this is the first we hear of it.
-                if self.exit_code.is_none() {
-                    warn!("connection lost: {}", p.get_str(1));
+                // synthesized locally (see `client_packet`), and to be expected once the server
+                // or the user has ended the session
+                if self.exit_code.is_some() {
+                    return;
                 }
-                let exit_code = self.connection_lost_code();
-                self.quit(event_loop, exit_code);
+                let (exit_code, reason) = self.why_lost(p.get_str(1));
+                warn!("connection lost: {reason}");
+                if !self.lost {
+                    self.quit(event_loop, exit_code);
+                }
             }
             "invalid-packet" => {
                 error!("invalid packet received: {}", p.get_str(1));
@@ -1567,7 +2022,10 @@ impl XpraClient {
             }
         };
         match AuthDialog::new(event_loop, context, prompt_text) {
-            Ok(dialog) => self.auth_dialog = Some(dialog),
+            Ok(dialog) => {
+                self.auth_dialog = Some(dialog);
+                self.update_dock();
+            }
             Err(e) => {
                 error!("cannot show the password dialog: {e}");
                 self.quit(event_loop, ExitCode::AuthenticationFailed);
@@ -1580,6 +2038,21 @@ impl XpraClient {
             WindowEvent::RedrawRequested => {
                 if let Some(dialog) = self.auth_dialog.as_mut() {
                     dialog.draw();
+                }
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                if let Some(dialog) = self.auth_dialog.as_mut() {
+                    dialog.set_modifiers(modifiers.state());
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(dialog) = self.auth_dialog.as_mut() {
+                    dialog.set_pointer(position);
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if let Some(dialog) = self.auth_dialog.as_mut() {
+                    dialog.handle_mouse(state, button);
                 }
             }
             WindowEvent::CloseRequested => self.cancel_auth(event_loop),
@@ -1611,12 +2084,17 @@ impl XpraClient {
     fn cancel_auth(&mut self, event_loop: &ActiveEventLoop) {
         error!("authentication cancelled");
         self.auth_dialog = None;
+        self.update_dock();
         self.pending_challenge = None;
         self.quit(event_loop, ExitCode::AuthenticationFailed);
     }
 
     fn process_hello(&mut self, event_loop: &ActiveEventLoop, hello: &Yaml) {
         self.process_mmap_caps(event_loop, hello);
+        // How this server's keymap names its modifiers, so that the ones we report are the names
+        // it can turn back into keys - see `get_modifier_state`.
+        self.modifier_names = parse_modifier_keysyms(hello);
+        debug!("server modifier map: {:?}", self.modifier_names);
         match &hello {
             Yaml::Hash(hash) => {
                 let version_key: Yaml = Yaml::String(VERSION_KEY_STR.to_string());
@@ -1624,6 +2102,12 @@ impl XpraClient {
                 if let Yaml::String(version_str) = version {
                     info!("server version {:?}", version_str);
                     self.server_version = version_str.to_string();
+                }
+                let session_name = yaml_hash_str(hello, "session_name".to_string());
+                if !session_name.is_empty() {
+                    info!("session name: {session_name:?}");
+                    self.session_name = session_name;
+                    self.update_tray();
                 }
                 // The server advertises the ping subsystem's own ping interval as `ping` (xpra
                 // server/subsystem/ping.py get_caps) - 0 when it was started with `--pings=0`,
@@ -1660,6 +2144,24 @@ impl XpraClient {
                     self.clipboard = Some(tx);
                     self.clipboard_enabled = true;
                     info!("clipboard sync enabled");
+                }
+                // The keyboard layout, in a packet of its own now that the handshake is done -
+                // the hello only asked the server to hold off (see `send_hello`). Without one the
+                // server keeps its own layout - `us` unless it was started otherwise - and any
+                // key that layout does not have cannot be pressed at all, however we name it: a
+                // Spanish keyboard gets no "\u{f1}", an Arabic one nothing whatsoever.
+                // `KeyboardConfig.parse` takes the attributes flat and re-nests them into
+                // `keymap` itself, and `force` makes the server apply the layout even when
+                // nothing else about the config changed. The handler is registered outside the
+                // server's `BACKWARDS_COMPATIBLE` branch (`init_packet_handlers`, xpra
+                // server/subsystem/keyboard.py), so this reaches a server run with
+                // XPRA_BACKWARDS_COMPATIBLE=0 as well.
+                if let Some(layout) = self.keyboard_layout.clone() {
+                    info!("keyboard layout: {layout}");
+                    self.write_json(json!([
+                        "keyboard-config",
+                        { "layout": layout, "force": true },
+                    ]));
                 }
                 #[cfg(windows)]
                 if self.audio_worker.is_some()
@@ -2055,8 +2557,7 @@ impl XpraClient {
 
     fn process_new_common(&mut self, event_loop: &ActiveEventLoop, packet: &Packet, override_redirect: bool) {
         let wid = packet.get_u64(1);
-        let x = packet.get_i32(2);
-        let y = packet.get_i32(3);
+        let (x, y) = self.server_to_local(packet.get_i32(2), packet.get_i32(3));
         let w = packet.get_u32(4);
         let h = packet.get_u32(5);
         // the dedicated `new-override-redirect` packet is the only signal in backwards-compatible
@@ -2067,22 +2568,109 @@ impl XpraClient {
         debug!("new window {:#x}, override-redirect={:?}", wid, override_redirect);
         let metadata = WindowMetadataUpdate::parse(&packet.main[6]);
         let title = metadata.title.clone().unwrap_or_default();
+        // The window this one belongs to: a dialog's "transient-for", or the "parent" a popup is
+        // positioned against (a Wayland server sends both for its xdg_popups). Only a window we
+        // already have counts - on an X11 server `transient-for` can also name a window that is
+        // not forwarded at all, such as the root.
+        let owner = metadata.transient_for.or(metadata.parent)
+            .filter(|owner| self.windows.contains_key(owner));
+        let modal = metadata.modal.unwrap_or(false) && !override_redirect;
+        // A popup's geometry is relative to its parent's client area, which only we know the
+        // position of (xpra client/subsystem/window/manager.py `_process_new_common`). On Wayland
+        // the parent's position reads back as (0,0), which leaves the offset as it was.
+        let (x, y) = match (metadata.parent.and_then(|p| self.windows.get(&p)), metadata.relative_position) {
+            (Some(parent), Some((rx, ry))) => {
+                let (px, py, _, _) = parent.get_geometry();
+                (px.saturating_add(rx), py.saturating_add(ry))
+            }
+            _ => (x, y),
+        };
         // override-redirect windows are never decorated; otherwise honour the metadata flag
         // (absent means decorated, as in xpra's own client - see `client/gui/window_base.py`)
         let decorated = !override_redirect
             && metadata.decorations.unwrap_or(true);
 
+        // x,y,w,h are server pixels; winit wants physical ones
+        let s = self.scale;
+        let (px, py) = (scaling::to_local(x, s), scaling::to_local(y, s));
         #[allow(unused_mut)]
         let mut attrs = Window::default_attributes()
             .with_title(&title)
-            .with_position(PhysicalPosition::new(x, y))
-            .with_inner_size(PhysicalSize::new(w.max(1), h.max(1)))
+            .with_position(PhysicalPosition::new(px, py))
+            .with_inner_size(PhysicalSize::new(scaling::to_local_size(w, s), scaling::to_local_size(h, s)))
             .with_decorations(decorated)
             .with_resizable(!override_redirect);
         #[cfg(target_os = "linux")]
         {
             use winit::platform::x11::WindowAttributesExtX11;
             attrs = attrs.with_override_redirect(override_redirect);
+        }
+        // The remote application's class, so the desktop groups its windows and finds its icon
+        // and `.desktop` entry - rather than filing every window under one "xpra" application.
+        // On X11 this is `WM_CLASS`; on Wayland the class becomes the `app_id`, which compositors
+        // match against `.desktop` file names. Only settable at creation, but it never changes.
+        #[cfg(target_os = "linux")]
+        if let Some((instance, class)) = &metadata.class_instance {
+            use winit::platform::wayland::{ActiveEventLoopExtWayland, WindowAttributesExtWayland};
+            use winit::platform::x11::WindowAttributesExtX11;
+            attrs = if event_loop.is_wayland() {
+                WindowAttributesExtWayland::with_name(attrs, class, instance)
+            } else {
+                WindowAttributesExtX11::with_name(attrs, class, instance)
+            };
+        }
+        // Attach the window to its owner, each platform its own way. Windows: an *owned* window
+        // stays above its owner, is hidden with it and is left out of the taskbar (not
+        // `with_parent_window`, which makes a WS_CHILD confined to the parent's client area).
+        // macOS: `with_parent_window` is `addChildWindow:ordered:`, so the window stays above
+        // its parent and moves with it. X11: see below. Wayland: winit exposes no
+        // `xdg_toplevel.set_parent`, so there is nothing to attach.
+        let owner_window = owner.and_then(|owner| self.windows.get(&owner)).map(|owner| owner.window.clone());
+        #[cfg(windows)]
+        if let Some(RawWindowHandle::Win32(handle)) = owner_window.as_ref().and_then(|w| raw_window_handle(w)) {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attrs = attrs.with_owner_window(handle.hwnd.get());
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(handle) = owner_window.as_ref().and_then(|w| raw_window_handle(w)) {
+            // SAFETY: the handle is that of a window we own, which is alive for this whole call
+            attrs = unsafe { attrs.with_parent_window(Some(handle)) };
+        }
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attrs = attrs.with_skip_taskbar(metadata.skip_taskbar.unwrap_or(false));
+        }
+        // X11 has no attribute for most hints, so they are set on the window by hand - before it
+        // is mapped, since that is when the window manager decides how to place and decorate it
+        // (client/x11_hints.rs).
+        #[cfg(target_os = "linux")]
+        let x11_initial = {
+            use winit::platform::x11::ActiveEventLoopExtX11;
+            let mut hints = InitialHints {
+                transient_for: owner_window.as_ref().and_then(|w| x11_window(w)),
+                ..Default::default()
+            };
+            if modal {
+                hints.states.push("MODAL");
+            }
+            // X11 only, and only before mapping (as in xpra's own client): it decides how the
+            // window manager decorates and places the window, and what a compositor animates
+            hints.window_types = metadata.window_type.clone().unwrap_or_default();
+            // X11 only: winit rewrites a Windows window's extended style from its own flags on
+            // every state change, which would drop the WS_EX_LAYERED that opacity needs there
+            hints.opacity = metadata.opacity.flatten();
+            // one-way: a window the user moves to another workspace is not reported back
+            if !override_redirect && event_loop.is_x11() {
+                hints.workspace = metadata.workspace
+                    .and_then(|workspace| self.x11_hints().and_then(|h| h.valid_workspace(workspace)));
+            }
+            hints.states.extend(metadata.net_wm_states().into_iter().filter(|(_, on)| *on).map(|(state, _)| state));
+            (event_loop.is_x11() && !hints.is_empty()).then_some(hints)
+        };
+        #[cfg(target_os = "linux")]
+        if x11_initial.is_some() {
+            attrs = attrs.with_visible(false);
         }
 
         let window = match event_loop.create_window(attrs) {
@@ -2093,6 +2681,24 @@ impl XpraClient {
             }
         };
         info!("new window {:#x} : {:?}", wid, title);
+        if owner.is_some() || modal {
+            debug!("window {:#x}: owner={:x?}, modal={}", wid, owner, modal);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(initial) = x11_initial {
+            if let (Some(hints), Some(xid)) = (self.x11_hints(), x11_window(&window)) {
+                hints.apply_initial(xid, &initial);
+            }
+            window.set_visible(true);
+        }
+        // a plain property, so mapped or not makes no difference: no reason to create the window
+        // hidden for it
+        #[cfg(target_os = "linux")]
+        if let (Some(icon_title), Some(xid)) = (&metadata.icon_title, x11_window(&window)) {
+            if let Some(hints) = self.x11_hints() {
+                hints.set_icon_name(xid, icon_title);
+            }
+        }
 
         // start the window off with the current session cursor (see process_cursor):
         if let Some(cursor) = self.current_cursor.clone() {
@@ -2100,11 +2706,34 @@ impl XpraClient {
         }
 
         let context = self.softbuffer_ctx.as_ref().expect("softbuffer context not initialized");
-        let mut xpra_window = XpraWindow::new(wid, window.clone(), context, w, h, override_redirect);
+        let mut xpra_window = XpraWindow::new(wid, window.clone(), context, w, h, s, override_redirect);
+        xpra_window.owner = owner;
+        xpra_window.parent = metadata.parent;
+        xpra_window.modal = modal;
+        // The x,y the server sends is where the *client area* goes, but the position attribute
+        // above places the window's frame (winit's docs for `with_position` on Windows and X11,
+        // and on Windows it is literally a `set_outer_position` call at creation) - so a decorated
+        // window opened a title bar's worth below and to the right of where the server put it,
+        // and the `window-map` below reported an origin the window did not actually have.
+        // The correction is the same one `process_window_move_resize` makes for every later move,
+        // and it has to happen here rather than in the attributes because the frame only exists
+        // once the window does. On a reparenting X11 window manager the frame is not there yet
+        // either, which leaves the offset at zero and this a no-op - the `Moved` event that
+        // follows the reparenting is what reports the real origin there.
+        // ... and then kept on screen: the correction above moves the frame up by the height
+        // of the title bar, which for a window the server placed at the top of its virtual
+        // screen puts that title bar - the only handle the window has - out of reach.
+        if decorated {
+            if let Some(outer) = xpra_window.to_outer_position(px, py) {
+                xpra_window.window.set_outer_position(xpra_window.on_screen_position(outer));
+            }
+        }
         Self::apply_window_metadata(&mut xpra_window, metadata);
         xpra_window.mapped = true;
         self.id_map.insert(window.id(), wid);
         self.windows.insert(wid, xpra_window);
+        self.update_modal_owners();
+        self.update_dock();
 
         if !override_redirect {
             self.send_window_map(wid, x, y, w, h);
@@ -2113,6 +2742,8 @@ impl XpraClient {
 
     fn process_window_move_resize(&mut self, packet: &Packet) {
         let wid = packet.get_u64(1);
+        // before the window is borrowed, since this reads the monitor layout off `self`
+        let (x, y) = self.server_to_local(packet.get_i32(2), packet.get_i32(3));
         let window = match self.windows.get_mut(&wid) {
             Some(window) => window,
             None => {
@@ -2120,17 +2751,38 @@ impl XpraClient {
                 return;
             }
         };
-        let x = packet.get_i32(2);
-        let y = packet.get_i32(3);
         let w = packet.get_u32(4);
         let h = packet.get_u32(5);
+        let s = window.scale();
+        update_resize_counter(window, packet, 6);
 
-        if let Some(outer) = window.to_outer_position(x, y) {
+        if let Some(outer) = window.to_outer_position(scaling::to_local(x, s), scaling::to_local(y, s)) {
             window.window.set_outer_position(outer);
         } else {
             debug!("window {:#x}: absolute positioning is not supported on this platform (Wayland)", wid);
         }
-        let _ = window.window.request_inner_size(PhysicalSize::new(w.max(1), h.max(1)));
+        let size = PhysicalSize::new(scaling::to_local_size(w, s), scaling::to_local_size(h, s));
+        let _ = window.window.request_inner_size(size);
+    }
+
+    // ["window-resized", wid, w, h, resize_counter]
+    // The size-only sibling of window-move-resize: the application resized its window without
+    // moving it (xpra server/source/window.py `resize_window`). Never renamed, so no legacy alias.
+    fn process_window_resized(&mut self, packet: &Packet) {
+        let wid = packet.get_u64(1);
+        let window = match self.windows.get_mut(&wid) {
+            Some(window) => window,
+            None => {
+                error!("cannot resize: window {:#x} not found", wid);
+                return;
+            }
+        };
+        let w = packet.get_u32(2);
+        let h = packet.get_u32(3);
+        let s = window.scale();
+        update_resize_counter(window, packet, 4);
+        let size = PhysicalSize::new(scaling::to_local_size(w, s), scaling::to_local_size(h, s));
+        let _ = window.window.request_inner_size(size);
     }
 
     // ["initiate-moveresize", wid, x_root, y_root, direction, button, source_indication]
@@ -2247,12 +2899,29 @@ impl XpraClient {
             self.release_pointer_grab();
         }
         let window = match self.windows.get(&wid) {
-            Some(window) => &window.window,
+            Some(window) => window,
             None => {
                 warn!("cannot grab pointer: window {:#x} not found", wid);
                 return;
             }
         };
+        // Never confine the pointer to an override-redirect window. An X11 pointer grab is not a
+        // confinement - `XGrabPointer` is called with `confine_to = None`, and it means "route the
+        // pointer events to this window", not "keep the cursor inside its rectangle" - so taking
+        // it as one is already an approximation. On a menu it is a deadlock: the grab window is
+        // the popup itself (122x50 for a qterminal context menu), dismissing it needs the pointer
+        // to leave, and the confinement is precisely what stops it. Nothing else can release the
+        // grab, since the server only ungrabs once the application drops the menu.
+        //
+        // Not confining is the same approximation already relied on where `Confined` does not
+        // exist (macOS, see below): the server's own grab keeps routing the events and dismisses
+        // the menu when the pointer leaves it.
+        if window.override_redirect {
+            debug!("not confining the pointer to override-redirect window {:#x}", wid);
+            self.pointer_grabbed = None;
+            return;
+        }
+        let window = &window.window;
         // Only `Confined` means what the server is asking for: keep the pointer inside this
         // window, still moving and still reporting where it is. `Locked` is a different feature -
         // it pins the cursor in place and reports raw deltas instead, for mouse-look in games -
@@ -2325,6 +2994,13 @@ impl XpraClient {
                 debug!("failed to decode cursor: {}", e);
                 return;
             }
+        };
+        // the server drew it for its own pixels: scale it with the windows it points at
+        let (w, h, rgba, xhot, yhot) = if self.scale != 1.0 {
+            let (sw, sh, scaled) = scaling::scale_rgba(w, h, &rgba, self.scale);
+            (sw, sh, scaled, (xhot as f64 * self.scale) as u32, (yhot as f64 * self.scale) as u32)
+        } else {
+            (w, h, rgba, xhot, yhot)
         };
         // winit takes u16 dimensions and a hotspot that must lie inside the image:
         let (cw, ch) = (w.min(u16::MAX as u32) as u16, h.min(u16::MAX as u32) as u16);
@@ -2431,8 +3107,44 @@ impl XpraClient {
         }
         if let Some(window) = self.windows.remove(&wid) {
             self.id_map.remove(&window.window.id());
+            // while the window still exists: Windows activates some other application if a
+            // modal window is destroyed before its owner is enabled again
+            self.update_modal_owners();
+            drop(window);
         } else {
             warn!("window {:#x} not found!", wid);
+        }
+        self.update_dock();
+    }
+
+    // Has the tray icon say which session it is for, and how that one is doing.
+    #[cfg(windows)]
+    pub fn update_tray(&mut self) {
+        let status = if !self.startup_complete {
+            if self.attempt > 0 { "reconnecting" } else { "connecting" }
+        } else if self.silent {
+            "not responding"
+        } else if self.windows.is_empty() {
+            "no window"
+        } else {
+            ""
+        };
+        if let Some(tray) = &mut self.tray {
+            tray.set_label(&tray::label(&self.session_name, &self.target, status));
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn update_tray(&mut self) {}
+
+    // Shows the Dock icon while there is a window to bring forward (see client/dock.rs).
+    fn update_dock(&mut self) {
+        self.update_tray();
+        let visible = !self.windows.is_empty() || self.auth_dialog.is_some();
+        if self.dock_visible != Some(visible) {
+            debug!("dock icon {}", if visible { "shown" } else { "hidden" });
+            dock::set_visible(visible);
+            self.dock_visible = Some(visible);
         }
     }
 
@@ -2447,26 +3159,141 @@ impl XpraClient {
                 return;
             }
         };
-        Self::apply_window_metadata(window, WindowMetadataUpdate::parse(metadata));
+        let update = WindowMetadataUpdate::parse(metadata);
+        #[cfg(target_os = "linux")]
+        if let (Some(xid), Some(opacity)) = (x11_window(&window.window), update.opacity) {
+            if let Some(hints) = self.x11_hints.get_or_init(X11Hints::new) {
+                hints.set_opacity(xid, opacity);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let (Some(xid), Some(icon_title)) = (x11_window(&window.window), &update.icon_title) {
+            if let Some(hints) = self.x11_hints.get_or_init(X11Hints::new) {
+                hints.set_icon_name(xid, icon_title);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let (Some(xid), Some(workspace), false) = (x11_window(&window.window), update.workspace, window.override_redirect) {
+            if let Some(hints) = self.x11_hints.get_or_init(X11Hints::new) {
+                if let Some(workspace) = hints.valid_workspace(workspace) {
+                    hints.set_workspace(xid, workspace);
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(xid) = x11_window(&window.window) {
+            let states = update.net_wm_states();
+            // the field rather than `x11_hints()`, which would borrow all of `self`
+            if let (false, Some(hints)) = (states.is_empty(), self.x11_hints.get_or_init(X11Hints::new)) {
+                for (state, on) in states {
+                    hints.set_state(xid, state, on);
+                }
+            }
+        }
+        let (transient_for, parent, modal, relative_position) =
+            (update.transient_for, update.parent, update.modal, update.relative_position);
+        Self::apply_window_metadata(window, update);
+        self.apply_window_relations(wid, transient_for, parent, modal, relative_position);
+    }
+
+    // The part of a `window-metadata` update that involves another window. Only some of it can
+    // change after creation: winit attaches an owned (Windows) or child (macOS) window at
+    // creation time and has no call to change it later, so a new owner is applied on X11 only,
+    // where it is just a property.
+    fn apply_window_relations(&mut self, wid: u64, transient_for: Option<u64>, parent: Option<u64>,
+                              modal: Option<bool>, relative_position: Option<(i32, i32)>) {
+        if let Some(parent) = parent {
+            if let Some(window) = self.windows.get_mut(&wid) {
+                window.parent = Some(parent);
+            }
+        }
+        // the server moved a popup relative to its parent (a Wayland xdg_popup reposition):
+        // resolve it against where the parent is on our side, as at creation
+        if let Some((rx, ry)) = relative_position {
+            let parent = self.windows.get(&wid).and_then(|w| w.parent).and_then(|p| self.windows.get(&p));
+            if let Some((px, py, _, _)) = parent.map(|parent| parent.get_geometry()) {
+                if let Some(window) = self.windows.get(&wid) {
+                    let s = window.scale();
+                    let (x, y) = (px.saturating_add(rx), py.saturating_add(ry));
+                    if let Some(outer) = window.to_outer_position(scaling::to_local(x, s), scaling::to_local(y, s)) {
+                        window.window.set_outer_position(outer);
+                    }
+                }
+            }
+        }
+        if let Some(owner) = transient_for.or(parent).filter(|owner| self.windows.contains_key(owner)) {
+            #[cfg(target_os = "linux")]
+            if let (Some(hints), Some(xid), Some(owner_xid)) = (
+                self.x11_hints(),
+                self.windows.get(&wid).and_then(|w| x11_window(&w.window)),
+                self.windows.get(&owner).and_then(|w| x11_window(&w.window)),
+            ) {
+                hints.set_transient_for(xid, owner_xid);
+                if let Some(window) = self.windows.get_mut(&wid) {
+                    window.owner = Some(owner);
+                }
+            }
+            if self.windows.get(&wid).and_then(|w| w.owner) != Some(owner) {
+                debug!("window {:#x}: cannot change its owner to {:#x} after creation on this platform", wid, owner);
+            }
+        }
+        if let Some(modal) = modal {
+            let Some(window) = self.windows.get_mut(&wid) else { return };
+            let modal = modal && !window.override_redirect;
+            if window.modal == modal {
+                return;
+            }
+            window.modal = modal;
+            #[cfg(target_os = "linux")]
+            if let (Some(hints), Some(xid)) = (self.x11_hints(), self.windows.get(&wid).and_then(|w| x11_window(&w.window))) {
+                hints.set_state(xid, "MODAL", modal);
+            }
+            self.update_modal_owners();
+        }
+    }
+
+    // Windows has no modal *hint*: a modal window is one whose owner is disabled for as long as
+    // it is open, which is also how GDK implements a modal window there. So every window owning
+    // an open modal window is disabled, and enabled again once there is none. The other
+    // platforms carry modality as a hint on the window itself (`_NET_WM_STATE_MODAL` on X11).
+    #[cfg(windows)]
+    fn update_modal_owners(&mut self) {
+        use winit::platform::windows::WindowExtWindows;
+        let blocked: HashSet<u64> = self.windows.values()
+            .filter(|window| window.modal)
+            .filter_map(|window| window.owner)
+            .collect();
+        for (wid, window) in self.windows.iter_mut() {
+            let disabled = blocked.contains(wid);
+            if window.disabled != disabled {
+                debug!("window {:#x} {}", wid, if disabled { "disabled by a modal window" } else { "enabled" });
+                window.window.set_enable(!disabled);
+                window.disabled = disabled;
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn update_modal_owners(&mut self) {}
+
+    #[cfg(target_os = "linux")]
+    fn x11_hints(&self) -> Option<&X11Hints> {
+        self.x11_hints.get_or_init(X11Hints::new).as_ref()
     }
 
     fn apply_window_metadata(window: &mut XpraWindow, update: WindowMetadataUpdate) {
         if let Some(title) = update.title {
-            window.window.set_title(&title);
+            window.set_title(title);
         }
         if let Some(decorations) = update.decorations {
             window.window.set_decorations(decorations && !window.override_redirect);
         }
         if let Some(constraints) = update.size_constraints {
-            window.window.set_min_inner_size(
-                constraints.minimum.map(|(w, h)| PhysicalSize::new(w, h)),
-            );
-            window.window.set_max_inner_size(
-                constraints.maximum.map(|(w, h)| PhysicalSize::new(w, h)),
-            );
-            window.window.set_resize_increments(
-                constraints.increment.map(|(w, h)| PhysicalSize::new(w, h)),
-            );
+            let s = window.scale();
+            let local = |(w, h): (u32, u32)| PhysicalSize::new(scaling::to_local_size(w, s), scaling::to_local_size(h, s));
+            window.window.set_min_inner_size(constraints.minimum.map(local));
+            window.window.set_max_inner_size(constraints.maximum.map(local));
+            window.window.set_resize_increments(constraints.increment.map(local));
             let fixed_size = constraints.minimum.is_some()
                 && constraints.minimum == constraints.maximum;
             window.window.set_resizable(!window.override_redirect && !fixed_size);
@@ -2504,6 +3331,20 @@ impl XpraClient {
                 WindowLevel::Normal
             };
             window.window.set_window_level(level);
+        }
+        // the application's urgency hint (_NET_WM_STATE_DEMANDS_ATTENTION): flash the taskbar
+        // entry / bounce the Dock icon. Informational rather than Critical, so it stops on its
+        // own once the window is focused. Menus and tooltips don't get to ask, as in xpra's own
+        // client (gtk3/window/base.py `set_attention_requested`).
+        #[cfg(windows)]
+        if let Some(skip_taskbar) = update.skip_taskbar {
+            use winit::platform::windows::WindowExtWindows;
+            window.window.set_skip_taskbar(skip_taskbar);
+        }
+        if let Some(attention) = update.attention_requested {
+            let request = (attention && !window.override_redirect)
+                .then_some(UserAttentionType::Informational);
+            window.window.request_user_attention(request);
         }
     }
 
@@ -2576,6 +3417,18 @@ impl XpraClient {
             }
             WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
                 if let Some(window) = self.windows.get_mut(&wid) {
+                    // A minimized window has no geometry worth reporting, and reporting it is
+                    // destructive: Windows parks one at -32000,-32000 and collapses it to the size
+                    // of its taskbar button, which we would forward as a `window-configure` and
+                    // the server would apply to the *real* window - which then stays there,
+                    // off-screen and 110x22, long after the local window is restored. Restoring
+                    // sends a second pair of events with the true geometry, so nothing is lost by
+                    // staying quiet here. `None` means the platform cannot tell (Wayland, where
+                    // there is no absolute position to report either way), which is not minimized.
+                    if window.window.is_minimized() == Some(true) {
+                        debug!("window {:#x} is minimized, keeping its remote geometry", wid);
+                        return;
+                    }
                     let size = window.window.inner_size();
                     window.resize(size.width, size.height);
                     let (x, y, w, h) = window.get_geometry();
@@ -2642,7 +3495,8 @@ impl XpraClient {
                     Key::Character(s) => s.to_string(),
                     _ => "".to_string(),
                 };
-                self.send_key_event(wid, keycode, &keyname, &keystr, pressed);
+                let keyval = key_to_xpra_keyval(&key_event.logical_key);
+                self.send_key_event(wid, keycode, &keyname, &keystr, keyval, pressed);
             }
             WindowEvent::CloseRequested => {
                 self.send_window_close(wid);
@@ -2673,11 +3527,16 @@ impl ApplicationHandler<Packet> for XpraClient {
                 Err(e) => warn!("system tray unavailable: {}", e),
             }
         }
+        self.update_tray();
         if !self.hello_sent {
             // measured here because this is the first callback that hands us an `ActiveEventLoop`,
             // which is what winit enumerates monitors through. Kept on `self` so the second hello
             // that answers an authentication challenge reports the same layout.
-            self.monitors = local_monitors(event_loop);
+            self.scale = display_scale(event_loop);
+            if self.scale != 1.0 {
+                info!("scaling windows by {} (set {}=off to disable)", self.scale, scaling::ENV);
+            }
+            self.monitors = local_monitors(event_loop, self.scale);
             self.desktop_size = total_display_size(&self.monitors);
             match self.desktop_size {
                 Some((w, h)) => info!("local display size: {w}x{h}"),
@@ -2689,6 +3548,10 @@ impl ApplicationHandler<Packet> for XpraClient {
                 info!("monitor {index} {:?}: {w}x{h} at {x},{y}{primary}", monitor.name);
             }
             self.start_read_loop();
+            // no limit on somebody typing a password for ssh, or deciding on a host key
+            if !(matches!(self.stream, Connection::Ssh(_)) && ssh::can_ask()) {
+                link::start_hello_timer(self.link.clone(), self.stream.try_clone().unwrap(), self.since, self.limits.answer);
+            }
             self.hello_sent = true;
             self.send_hello(None);
         }
@@ -2733,6 +3596,29 @@ fn physical_key_to_xpra_keycode(physical_key: PhysicalKey) -> u32 {
     }
 }
 
+// The X11 keysym *value* of a key, or 0 when we have none to offer. This is the server's last
+// resort when the keysym *name* we send is not one it knows (`find_matching_keycode`, xpra
+// x11/server/keyboard_config.py): keysym names are ascii, so a character key like `\u{f1}` never has
+// one - `canonical_keysym` hands a non-ascii name straight back (xpra x11/xkbhelper.py) - and with
+// the keyval left at 0 the server had nothing else to match on and dropped the keystroke.
+// The mapping is X11's own: a latin-1 character is its own keysym, and anything above that lives
+// in the unicode range at 0x01000000 + codepoint.
+fn key_to_xpra_keyval(key: &Key) -> u32 {
+    let Key::Character(text) = key else {
+        return 0;
+    };
+    let mut chars = text.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        // several characters at once is an input-method commit, not a key we can name
+        return 0;
+    };
+    match c as u32 {
+        codepoint @ 0x20..=0xff => codepoint,
+        codepoint => 0x0100_0000 + codepoint,
+    }
+}
+
+
 fn key_to_xpra_keyname(key: &Key) -> String {
     match key {
         // most printable characters (letters, digits) are their own X11 keysym name,
@@ -2749,7 +3635,50 @@ fn key_to_xpra_keyname(key: &Key) -> String {
             "[" => "bracketleft",
             "]" => "bracketright",
             "\\" => "backslash",
+            // The shifted forms need their own names too: winit reports the *character* the key
+            // produces, so with Shift held this arm sees "+" rather than "=", and a literal "+"
+            // is not a keysym name - the server looks the name up in its keymap and finds
+            // nothing, so the keystroke never reaches the application. That is why Ctrl+minus
+            // (unshifted, already named here) worked while Ctrl+Shift+plus did not.
+            // Names are the X11 ones, from `keysymdef.h`.
+            "+" => "plus",
+            "_" => "underscore",
+            "!" => "exclam",
+            "@" => "at",
+            "#" => "numbersign",
+            "$" => "dollar",
+            "%" => "percent",
+            "^" => "asciicircum",
+            "&" => "ampersand",
+            "*" => "asterisk",
+            "(" => "parenleft",
+            ")" => "parenright",
+            "{" => "braceleft",
+            "}" => "braceright",
+            "|" => "bar",
+            ":" => "colon",
+            "\"" => "quotedbl",
+            "<" => "less",
+            ">" => "greater",
+            "?" => "question",
+            "~" => "asciitilde",
+            // letters and digits are their own keysym name, so they fall through unchanged
             other => other,
+        }.to_string(),
+        // A dead key composes with the keystroke that follows it, so X11 gives it a keysym of
+        // its own rather than the accent it displays. winit hands us that accent as a plain
+        // character (`Key::Dead(Some('\u{b4}'))`), which is neither a name the server can look up
+        // nor the key we want pressed - so every dead key fell through to the catch-all below and
+        // was dropped, which is what made accented characters impossible to type.
+        Key::Dead(Some(accent)) => match accent {
+            '`' => "dead_grave",
+            '\u{b4}' => "dead_acute",
+            '^' => "dead_circumflex",
+            '~' => "dead_tilde",
+            '\u{a8}' => "dead_diaeresis",
+            '\u{b8}' => "dead_cedilla",
+            '\u{b0}' => "dead_abovering",
+            _ => "",
         }.to_string(),
         Key::Named(named) => match named {
             NamedKey::Enter => "Return",
@@ -2767,11 +3696,20 @@ fn key_to_xpra_keyname(key: &Key) -> String {
             NamedKey::PageUp => "Prior",
             NamedKey::PageDown => "Next",
             NamedKey::Insert => "Insert",
-            NamedKey::Shift => "shift",
-            NamedKey::Control => "control",
-            NamedKey::Alt => "mod1",
-            NamedKey::AltGraph => "mod5",
-            NamedKey::Super => "super",
+            // The modifier keys are keysym names too, like everything else in this table. The
+            // X11 *modifier* names these used to send only ever matched through the server's
+            // "could this be a modifier?" fallback, which looks the name up in the X11 modifier
+            // map (`find_matching_keycode`, xpra x11/server/keyboard_config.py) - and that map
+            // has no "super" entry, so the Super key resolved to no keycode at all and was
+            // dropped, the same way the shifted punctuation above was.
+            // Always the left-hand keysym: winit reports the side in `KeyEvent::location`, but
+            // the fallback picked the modifier's first keycode either way, so naming Shift_L for
+            // a right-hand Shift is what the server already did.
+            NamedKey::Shift => "Shift_L",
+            NamedKey::Control => "Control_L",
+            NamedKey::Alt => "Alt_L",
+            NamedKey::AltGraph => "ISO_Level3_Shift",
+            NamedKey::Super => "Super_L",
             NamedKey::CapsLock => "Caps_Lock",
             NamedKey::NumLock => "Num_Lock",
             NamedKey::ScrollLock => "Scroll_Lock",
@@ -2790,15 +3728,182 @@ fn key_to_xpra_keyname(key: &Key) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        client_encodings, draw_ack_packet, server_encodings,
-        WindowMetadataUpdate, WindowSizeConstraints,
+        client_encodings, draw_ack_packet, parse_modifier_keysyms, server_encodings,
+        layout_origin, key_to_xpra_keyname, key_to_xpra_keyval,
+        MonitorInfo, WindowMetadataUpdate, WindowSizeConstraints,
     };
+    use winit::keyboard::{Key, NamedKey};
     use serde_json::json;
     use yaml_rust2::YamlLoader;
 
     fn parse_metadata(yaml: &str) -> WindowMetadataUpdate {
         let documents = YamlLoader::load_from_str(yaml).unwrap();
         WindowMetadataUpdate::parse(&documents[0])
+    }
+
+    #[test]
+    fn cardinals_keep_the_low_32_bits() {
+        let opacity = |yaml: &str| parse_metadata(yaml).opacity;
+        assert_eq!(opacity("{opacity: 2147483648}"), Some(Some(0x8000_0000)));
+        // the sign-extended form an X11 server sends, which YAML hands back as a Real
+        assert_eq!(opacity("{opacity: 18446744071562067968}"), Some(Some(0x8000_0000)));
+        assert_eq!(opacity("{opacity: 0}"), Some(Some(0)));
+        // unset, and fully opaque, both mean "remove the property"
+        assert_eq!(opacity("{opacity: -1}"), Some(None));
+        assert_eq!(opacity("{opacity: 4294967295}"), Some(None));
+        assert_eq!(opacity("{title: x}"), None);
+    }
+
+    #[test]
+    fn the_modifier_map_is_read_from_either_spelling() {
+        let parse = |yaml: &str| {
+            let documents = YamlLoader::load_from_str(yaml).unwrap();
+            parse_modifier_keysyms(&documents[0])
+        };
+        // `modifiers-keynames` is the map the server itself uses to turn a modifier name back
+        // into a key to press, so it is the one to read when both are there. Note mod3 rather
+        // than mod4: that is what a server with no client keycodes to work from falls back to
+        // (`DEFAULT_MODIFIER_MEANINGS`), and the whole reason for not assuming.
+        let names = parse("
+modifiers-keynames:
+  mod3: [Super_L, Super_R]
+  mod1: [Alt_L, Alt_R]
+");
+        assert_eq!(names.get("Super_L"), Some(&"mod3".to_string()));
+        assert_eq!(names.get("Alt_R"), Some(&"mod1".to_string()));
+
+        // `modifier_keycodes` nests each keysym in a pair, and xpra builds those as both
+        // (keycode, keysym) and (keysym, level) - so the string is taken from either position.
+        let names = parse("
+modifier_keycodes:
+  mod4: [[115, Super_L], [Super_R, 1]]
+");
+        assert_eq!(names.get("Super_L"), Some(&"mod4".to_string()));
+        assert_eq!(names.get("Super_R"), Some(&"mod4".to_string()));
+
+        // a server with no X11 keyboard configuration sends neither, and the conventional names
+        // in `get_modifier_state` are left to stand
+        assert!(parse("keyboard: true").is_empty());
+    }
+
+    fn monitor(x: i32, y: i32, w: u32, h: u32) -> MonitorInfo {
+        MonitorInfo {
+            name: String::new(),
+            primary: false,
+            geometry: (x, y, w, h),
+            refresh_rate_millihertz: None,
+        }
+    }
+
+    #[test]
+    fn layout_origin_is_the_offset_the_server_rebases_away() {
+        // a single monitor at the origin, and the layout needs no correction at all
+        assert_eq!(layout_origin(&[monitor(0, 0, 1920, 1200)]), (0, 0));
+        // nothing was sent to the server either, so there is nothing to undo
+        assert_eq!(layout_origin(&[]), (0, 0));
+        // three side by side with the secondary to the *left* of the primary: the server rebases
+        // the layout to start at 0, so its coordinates are ours shifted by a whole screen
+        let three = [
+            monitor(0, 0, 1920, 1200),
+            monitor(-1920, 0, 1920, 1200),
+            monitor(1920, 0, 1920, 1200),
+        ];
+        assert_eq!(layout_origin(&three), (-1920, 0));
+        // a monitor above the primary one moves the origin on the other axis too
+        assert_eq!(
+            layout_origin(&[monitor(0, 0, 1920, 1200), monitor(-1920, -300, 1920, 1200)]),
+            (-1920, -300),
+        );
+        // and a layout that already starts at the origin is left alone
+        assert_eq!(
+            layout_origin(&[monitor(0, 0, 1920, 1200), monitor(1920, 0, 1920, 1200)]),
+            (0, 0),
+        );
+    }
+
+    #[test]
+    fn punctuation_keys_are_named_in_both_shift_states() {
+        // Every key whose unshifted form is named here has a shifted form that needs a name too:
+        // winit reports the character produced, so Shift changes what this function is handed.
+        // Sending a literal "+" instead of "plus" is a name the server cannot look up, and the
+        // keystroke is dropped - which is what broke the zoom-in shortcut while zoom-out worked.
+        let pairs = [
+            ("-", "minus"), ("+", "plus"),
+            ("=", "equal"), ("_", "underscore"),
+            (",", "comma"), ("<", "less"),
+            (".", "period"), (">", "greater"),
+            ("/", "slash"), ("?", "question"),
+            (";", "semicolon"), (":", "colon"),
+            ("'", "apostrophe"), ("\"", "quotedbl"),
+            ("`", "grave"), ("~", "asciitilde"),
+            ("[", "bracketleft"), ("{", "braceleft"),
+            ("]", "bracketright"), ("}", "braceright"),
+            ("\\", "backslash"), ("|", "bar"),
+            ("1", "1"), ("!", "exclam"),
+            ("2", "2"), ("@", "at"),
+            ("3", "3"), ("#", "numbersign"),
+            ("4", "4"), ("$", "dollar"),
+            ("5", "5"), ("%", "percent"),
+            ("6", "6"), ("^", "asciicircum"),
+            ("7", "7"), ("&", "ampersand"),
+            ("8", "8"), ("*", "asterisk"),
+            ("9", "9"), ("(", "parenleft"),
+            ("0", "0"), (")", "parenright"),
+        ];
+        for (character, keyname) in pairs {
+            let key = Key::Character(character.into());
+            assert_eq!(key_to_xpra_keyname(&key), keyname, "wrong keysym name for {character:?}");
+        }
+        // letters carry their own name, in either case
+        for character in ["a", "A", "z", "Z"] {
+            let key = Key::Character(character.into());
+            assert_eq!(key_to_xpra_keyname(&key), character);
+        }
+    }
+
+    #[test]
+    fn modifier_keys_are_named_by_their_keysym() {
+        // Same rule as the punctuation above: the server resolves a key event by keysym name, so
+        // the modifier keys need their keysyms rather than the names of the X11 modifiers they
+        // happen to be bound to - a lookup that has no "super" entry to find.
+        let named = |key| key_to_xpra_keyname(&Key::Named(key));
+        assert_eq!(named(NamedKey::Shift), "Shift_L");
+        assert_eq!(named(NamedKey::Control), "Control_L");
+        assert_eq!(named(NamedKey::Alt), "Alt_L");
+        assert_eq!(named(NamedKey::AltGraph), "ISO_Level3_Shift");
+        assert_eq!(named(NamedKey::Super), "Super_L");
+        // the rest of the table was already made of keysyms
+        assert_eq!(named(NamedKey::PageUp), "Prior");
+        assert_eq!(named(NamedKey::CapsLock), "Caps_Lock");
+    }
+
+    #[test]
+    fn dead_keys_are_named_as_dead_keysyms() {
+        // winit reports the accent a dead key displays, but pressing that accent is not what the
+        // key does: it has to arrive as the composing keysym or nothing ever combines with it.
+        let dead = |accent| key_to_xpra_keyname(&Key::Dead(Some(accent)));
+        assert_eq!(dead('\u{b4}'), "dead_acute");
+        assert_eq!(dead('`'), "dead_grave");
+        assert_eq!(dead('~'), "dead_tilde");
+        assert_eq!(dead('^'), "dead_circumflex");
+        assert_eq!(dead('\u{a8}'), "dead_diaeresis");
+        // an accent we have no keysym for stays empty rather than being sent as a character
+        assert_eq!(dead('\u{2d9}'), "");
+        assert_eq!(key_to_xpra_keyname(&Key::Dead(None)), "");
+    }
+
+    #[test]
+    fn keyvals_are_the_x11_keysym_values() {
+        let keyval = |text: &str| key_to_xpra_keyval(&Key::Character(text.into()));
+        // a latin-1 character is its own keysym, which is the only way the server can resolve a
+        // key whose *name* is not ascii and therefore not a keysym name at all
+        assert_eq!(keyval("a"), 0x61);
+        assert_eq!(keyval("\u{f1}"), 0xf1);
+        // above latin-1 the unicode keysym range is used
+        assert_eq!(keyval("\u{20ac}"), 0x0100_20ac);
+        // nothing to offer for a named key, or for an input-method commit of several characters
+        assert_eq!(key_to_xpra_keyval(&Key::Named(NamedKey::Enter)), 0);
+        assert_eq!(keyval("ok"), 0);
     }
 
     #[test]
@@ -2812,6 +3917,20 @@ mod tests {
                 iconic: 0,
                 above: true,
                 below: false,
+                attention-requested: true,
+                class-instance: ["gnome-calculator", "Gnome-calculator"],
+                window-type: ["DIALOG", "NORMAL"],
+                skip-taskbar: true,
+                skip-pager: 0,
+                sticky: true,
+                shaded: false,
+                opacity: -1,
+                workspace: 18446744073709551615,
+                icon-title: "Terminal (minimized)",
+                transient-for: 3,
+                parent: 0,
+                modal: true,
+                relative-position: [-4, 20],
                 size-constraints: {
                     minimum-size: [320, 200],
                     maximum-size: [1920, 1080],
@@ -2829,6 +3948,20 @@ mod tests {
                 iconic: Some(false),
                 above: Some(true),
                 below: Some(false),
+                attention_requested: Some(true),
+                skip_taskbar: Some(true),
+                skip_pager: Some(false),
+                sticky: Some(true),
+                shaded: Some(false),
+                class_instance: Some(("gnome-calculator".to_string(), "Gnome-calculator".to_string())),
+                window_type: Some(vec!["DIALOG".to_string(), "NORMAL".to_string()]),
+                opacity: Some(None),
+                workspace: Some(0xffff_ffff),
+                icon_title: Some("Terminal (minimized)".to_string()),
+                transient_for: Some(3),
+                parent: None,
+                modal: Some(true),
+                relative_position: Some((-4, 20)),
                 size_constraints: Some(WindowSizeConstraints {
                     minimum: Some((320, 200)),
                     maximum: Some((1920, 1080)),

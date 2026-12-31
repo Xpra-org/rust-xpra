@@ -2,9 +2,9 @@ name: Rust
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "v*.x" ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "v*.x" ]
 
 env:
   CARGO_TERM_COLOR: always
@@ -47,6 +47,8 @@ jobs:
           libwayland-dev
     - name: Build
       run: cargo build --verbose
+    - name: Check Debian source version
+      run: cargo test --test packaging_version --verbose
 
   ssh-native:
 
@@ -57,7 +59,17 @@ jobs:
     - name: Install system dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y           nasm           cmake           pkg-config           libx11-dev           libxrandr-dev           libxi-dev           libxcursor-dev           libxkbcommon-dev           libwayland-dev           openssh-server
+        sudo apt-get install -y \
+          nasm \
+          cmake \
+          pkg-config \
+          libx11-dev \
+          libxrandr-dev \
+          libxi-dev \
+          libxcursor-dev \
+          libxkbcommon-dev \
+          libwayland-dev \
+          openssh-server
     - name: Build
       run: cargo build --features ssh-native --verbose
     # tests/ssh.rs starts its own sshd on a free port and connects to it through the transport:

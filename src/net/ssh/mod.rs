@@ -1,3 +1,4 @@
+// src/net/ssh/mod.rs
 // `ssh://` transport, in one of two mutually exclusive implementations:
 //
 // - `exec.rs` (the default) shells out to the system `ssh` binary and treats
@@ -12,8 +13,9 @@
 //   machinery above comes with it.
 //
 // Which one is compiled is a build-time choice, so both expose the same
-// `connect()` signature and the same `SshStream` type and nothing outside this
-// module needs to know which is in use (`net/connection.rs` in particular).
+// functions and the same `SshStream` type, down to the exit status it ends
+// with, and nothing outside this module needs to know which is in use
+// (`net/connection.rs` and the client in particular).
 //
 // What both share is the remote command: `xpra _proxy [display]`, xpra's own
 // subcommand for bridging stdin/stdout to an existing display's unix-domain
@@ -26,12 +28,13 @@
 // shared prefix, which is how xpra is deployed on a cluster whose nodes have no
 // xpra package and where no one has root. The python client calls the same
 // option `--remote-xpra`.
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[cfg(not(feature = "ssh-native"))]
 mod exec;
 #[cfg(not(feature = "ssh-native"))]
-pub use exec::{connect, SshStream};
+pub use exec::{can_ask, connect, split_command, SshStream};
 
 #[cfg(feature = "ssh-native")]
 mod auth;
@@ -40,7 +43,27 @@ mod host;
 #[cfg(feature = "ssh-native")]
 mod native;
 #[cfg(feature = "ssh-native")]
-pub use native::{connect, SshStream};
+pub use native::{can_ask, connect, split_command, SshStream};
+
+// How to run the ssh side of an `ssh://` connection: both options only mean
+// something there, so they travel together.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Settings {
+    // `--ssh`, already split into words: the program and its own options. `None` runs `ssh`.
+    // Always `None` with `ssh-native`, which runs no program (see its `split_command`).
+    pub command: Option<Vec<String>>,
+    // `--remote-xpra`: the xpra to run on the remote host instead of the one on its PATH.
+    pub remote_xpra: Option<String>,
+}
+
+impl Settings {
+    pub fn is_set(&self) -> bool {
+        self.command.is_some() || self.remote_xpra.is_some()
+    }
+}
+
+type Secret = dyn Fn(&str) -> Option<String> + Send + Sync;
+type Confirm = dyn Fn(&str) -> bool + Send + Sync;
 
 // The questions an ssh handshake can ask, answered by whoever called `connect`.
 // `net/` is the library half of the crate and cannot reach into `client/`,
@@ -51,16 +74,53 @@ pub use native::{connect, SshStream};
 #[derive(Clone)]
 pub struct SshPrompt {
     // prompt text -> a secret (a password, or a key's passphrase)
-    pub secret: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    secret: Arc<Secret>,
     // question text -> true to accept (an unknown host key)
-    pub confirm: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    confirm: Arc<Confirm>,
+    asked: Arc<Mutex<Asked>>,
+}
+
+#[derive(Default)]
+struct Asked {
+    answered: Duration,
+    // the question that is still open
+    since: Option<Instant>,
 }
 
 impl SshPrompt {
+    pub fn new(secret: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+               confirm: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
+        SshPrompt { secret: Arc::new(secret), confirm: Arc::new(confirm), asked: Default::default() }
+    }
+
     // A prompt that declines everything, for the paths that cannot ask: enough
     // for an agent or a passphrase-less key, and a clean failure otherwise.
     pub fn none() -> Self {
-        SshPrompt { secret: Arc::new(|_| None), confirm: Arc::new(|_| false) }
+        SshPrompt::new(|_| None, |_| false)
+    }
+
+    pub fn secret(&self, prompt: &str) -> Option<String> {
+        self.ask(|| (self.secret)(prompt))
+    }
+
+    pub fn confirm(&self, question: &str) -> bool {
+        self.ask(|| (self.confirm)(question))
+    }
+
+    fn ask<T>(&self, question: impl FnOnce() -> T) -> T {
+        self.asked.lock().unwrap().since = Some(Instant::now());
+        let answer = question();
+        let mut asked = self.asked.lock().unwrap();
+        let time = asked.since.take().map_or(Duration::ZERO, |since| since.elapsed());
+        asked.answered += time;
+        answer
+    }
+
+    // How long the answers have taken, the one we are waiting for included: `--timeout` is for the
+    // server to answer in, not for the user.
+    pub fn waited(&self) -> Duration {
+        let asked = self.asked.lock().unwrap();
+        asked.answered + asked.since.map_or(Duration::ZERO, |since| since.elapsed())
     }
 }
 
@@ -117,5 +177,28 @@ mod tests {
         let script = proxy_script("10", Some(path));
         assert_eq!(script.matches(&shell_quote(path)).count(), 3, "{script}");
         assert_eq!(remote_command("10", Some(path)), format!("sh -c {}", shell_quote(&script)));
+    }
+
+    #[test]
+    fn settings_are_set_by_either_option() {
+        assert!(!Settings::default().is_set());
+        assert!(Settings { command: Some(vec!["ssh".into()]), remote_xpra: None }.is_set());
+        assert!(Settings { command: None, remote_xpra: Some("/x".into()) }.is_set());
+    }
+
+    #[test]
+    fn the_time_a_question_takes_is_counted_while_it_is_open_and_after() {
+        const ANSWER: Duration = Duration::from_millis(200);
+        let prompt = SshPrompt::new(|_| { std::thread::sleep(ANSWER); None }, |_| true);
+        assert_eq!(prompt.waited(), Duration::ZERO);
+        let asking = prompt.clone();
+        let question = std::thread::spawn(move || asking.secret("password"));
+        std::thread::sleep(ANSWER / 2);
+        assert!(prompt.waited() > Duration::ZERO);
+        question.join().unwrap();
+        let waited = prompt.waited();
+        assert!(waited >= ANSWER, "{waited:?}");
+        std::thread::sleep(ANSWER / 2);
+        assert_eq!(prompt.waited(), waited);
     }
 }

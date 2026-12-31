@@ -1,3 +1,4 @@
+// src/net/ssh/host.rs
 // Host-key verification for the native ssh transport: the `russh::client::Handler` the handshake
 // calls back into, and the `known_hosts` policy behind it.
 //
@@ -7,9 +8,9 @@
 // is either a rebuilt server or somebody sitting in the middle, and only the user can tell which.
 use std::path::{Path, PathBuf};
 
-use log::info;
+use log::{info, warn};
 
-use russh::client::Session;
+use russh::client::{DisconnectReason, Session};
 use russh::keys::{known_hosts, HashAlg, PublicKey, PublicKeyOrCertificate};
 
 use super::SshPrompt;
@@ -73,6 +74,20 @@ impl russh::client::Handler for Client {
         }
         Ok(())
     }
+
+    // Why the connection ended, when it was not us: all the stream can tell is that it did.
+    async fn disconnected(&mut self, reason: DisconnectReason<Self::Error>) -> Result<(), Self::Error> {
+        match reason {
+            DisconnectReason::ReceivedDisconnect(info) => {
+                warn!("ssh: the server closed the connection: {} ({:?})", info.message, info.reason_code);
+                Ok(())
+            }
+            DisconnectReason::Error(e) => {
+                warn!("ssh: {e}");
+                Err(e)
+            }
+        }
+    }
 }
 
 // What `known_hosts` has to say about the key we were offered.
@@ -113,7 +128,7 @@ fn accept(host: &str, port: u16, key: &PublicKey, path: &Path, prompt: &SshPromp
              of {}. If the server really was rebuilt, remove that line; otherwise somebody is \
              intercepting this connection.", path.display())),
         Verdict::Unknown => {
-            if !(prompt.confirm)(&question(host, key)) {
+            if !prompt.confirm(&question(host, key)) {
                 return Err(format!(
                     "the host key for {host} ({}) was not accepted. Set XPRA_SSH_ACCEPT_NEW_HOST=yes \
                      to accept it, or add it to {} yourself.",
@@ -129,7 +144,6 @@ fn accept(host: &str, port: u16, key: &PublicKey, path: &Path, prompt: &SshPromp
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use russh::keys::ssh_key::public::{Ed25519PublicKey, KeyData};
@@ -151,7 +165,7 @@ mod tests {
     }
 
     fn prompt(answer: bool) -> SshPrompt {
-        SshPrompt { secret: Arc::new(|_| None), confirm: Arc::new(move |_| answer) }
+        SshPrompt::new(|_| None, move |_| answer)
     }
 
     #[test]

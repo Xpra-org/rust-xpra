@@ -356,9 +356,10 @@ fn enumerate_opus_decoder() -> Result<IMFTransform, String> {
             guidMajorType: MFMediaType_Audio,
             guidSubtype: MFAudioFormat_Opus,
         };
+        // the only output Windows registers its Opus decoder with; `copy_pcm` converts it.
         let output = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Audio,
-            guidSubtype: MFAudioFormat_PCM,
+            guidSubtype: MFAudioFormat_Float,
         };
         let flags = MFT_ENUM_FLAG(
             MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_LOCALMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0,
@@ -426,22 +427,25 @@ impl OpusDecoder {
                 .map_err(|e| format!("Opus decoder SetInputType: {e}"))?;
 
             let channels = header.channels as u32;
-            let block_align = channels * 2;
+            let block_align = channels * 4;
+            // required for float output: front centre, or front left and right.
+            let channel_mask = if channels == 1 { 0x4 } else { 0x3 };
             let output = MFCreateMediaType().map_err(|e| format!("MFCreateMediaType: {e}"))?;
             output
                 .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
-                .and_then(|_| output.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM))
+                .and_then(|_| output.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float))
                 .and_then(|_| output.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels))
                 .and_then(|_| output.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, SAMPLE_RATE))
-                .and_then(|_| output.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16))
+                .and_then(|_| output.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32))
+                .and_then(|_| output.SetUINT32(&MF_MT_AUDIO_CHANNEL_MASK, channel_mask))
                 .and_then(|_| output.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, block_align))
                 .and_then(|_| {
                     output.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, SAMPLE_RATE * block_align)
                 })
-                .map_err(|e| format!("setting PCM output media type: {e}"))?;
+                .map_err(|e| format!("setting float output media type: {e}"))?;
             transform
                 .SetOutputType(0, &output, 0)
-                .map_err(|e| format!("Opus decoder SetOutputType(PCM): {e}"))?;
+                .map_err(|e| format!("Opus decoder SetOutputType(float): {e}"))?;
             transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
                 .and_then(|_| transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0))
@@ -503,7 +507,7 @@ impl OpusDecoder {
                 .GetOutputStreamInfo(0)
                 .map_err(|e| format!("Opus decoder GetOutputStreamInfo: {e}"))?;
             let provides = (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
-            let maximum_packet_bytes = 5760 * self.channels as u32 * 2;
+            let maximum_packet_bytes = 5760 * self.channels as u32 * 4;
             let mut buffers = [MFT_OUTPUT_DATA_BUFFER::default(); 1];
             buffers[0].dwStreamID = 0;
             if !provides {
@@ -847,6 +851,7 @@ fn alloc_sample(size: u32) -> Result<IMFSample, String> {
     }
 }
 
+// the decoder's float samples as 16-bit ones (`as` saturates, so a peak above 1.0 only clips).
 fn copy_pcm(sample: &IMFSample) -> Result<Vec<i16>, String> {
     unsafe {
         let buffer = sample
@@ -857,9 +862,9 @@ fn copy_pcm(sample: &IMFSample) -> Result<Vec<i16>, String> {
         buffer
             .Lock(&mut data, None, Some(&mut length))
             .map_err(|e| format!("locking decoded PCM: {e}"))?;
-        let sample_count = length as usize / 2;
-        let source = slice::from_raw_parts(data.cast::<i16>(), sample_count);
-        let output = source.to_vec();
+        let sample_count = length as usize / 4;
+        let source = slice::from_raw_parts(data.cast::<f32>(), sample_count);
+        let output = source.iter().map(|value| (value * 32768.0).round() as i16).collect();
         let _ = buffer.Unlock();
         Ok(output)
     }
@@ -918,7 +923,12 @@ mod tests {
         let pcm = decoder
             .decode(&decode_hex(OPUS_PACKET_HEX), Some(0), Some(20_000_000))
             .expect("captured bare Opus packet did not decode");
-        assert!(!pcm.is_empty());
+        // a 20ms stereo frame, less the pre-skip, and not silence:
+        assert_eq!(pcm.len(), (960 - 312) * 2);
+        assert!(pcm.iter().any(|value| value.unsigned_abs() > 1000));
+        let mut mono = OPUS_HEAD.to_vec();
+        mono[9] = 1;
+        OpusDecoder::new(OpusHeader::parse(&mono).unwrap(), &mono).expect("no mono output");
         if initialized {
             unsafe { CoUninitialize() };
         }

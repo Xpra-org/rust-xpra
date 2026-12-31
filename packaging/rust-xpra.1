@@ -5,7 +5,7 @@
 .\"
 .\" The distribution packages install the binary as `rust-xpra` (see packaging/README.md),
 .\" so that is the name documented here - the cargo binary itself is called `xpra`.
-.TH RUST\-XPRA 1 "2026\-07\-30" "rust\-xpra 0.3.0" "User Commands"
+.TH RUST\-XPRA 1 "2026\-11\-09" "rust\-xpra 0.5.0" "User Commands"
 .SH NAME
 rust\-xpra \- Xpra client written in Rust
 .SH SYNOPSIS
@@ -89,16 +89,63 @@ guard as the bare name, so one that is missing or not executable is reported as 
 rather than as a broken connection. Using this option with any other kind of target is
 an error, since no other transport runs anything on the remote host.
 .TP
-.B \-\-ssl\-insecure
-Connect to an
+.BI \-\-ssh= COMMAND
+Run
+.I COMMAND
+instead of
+.B ssh
+for an
+.B ssh://
+target: another ssh binary (PuTTY's
+.BR plink ,
+recognised by its file name, is given \fB\-P\fR for the port instead of \fB\-p\fR),
+or ssh with options of its own, such as a
+.B ProxyCommand
+for a host that is only reachable through a relay. The client still appends its own
+arguments (\fB\-x \-T\fR, the port, the user, the host and the remote command) after
+its words, and since OpenSSH keeps the first value it is given for an option, a
+\fB\-p\fR, \fB\-l\fR, \fB\-oPort=\fR or \fB\-oUser=\fR in
+.I COMMAND
+overrides the port and user of the target.
+.I COMMAND
+is split into words at whitespace, and single or double quotes group words; unlike
+the python client's
+.BR \-\-ssh ,
+a backslash is an ordinary character, so a Windows path needs no escaping. Using this
+option with any other kind of target is an error.
+.TP
+.BI \-\-timeout= SECONDS
+Give up on a server that has not answered in this time, connecting included, and on a
+session that has gone quiet for as long. The default is 60, with no limit on connecting
+but the system's.
+.TP
+.B \-\-reconnect=yes
+When the connection is lost, connect again with the same arguments, for about 10
+minutes. This does not apply when the server ends the session, or when
+.B ssh
+gets through and finds no session there. The default is
+.BR no .
+.TP
+.BI \-\-disconnect= TARGET
+Have the client that is running with this
+.I TARGET
+disconnect, and wait for it to end; the applications go on running on the server. The
+exit status is 7 if there is none. MS Windows only: elsewhere, send the client a
+.BR SIGTERM .
+.TP
+.BI \-\-verify\-tls= PATH
+Verify an
 .B ssl://
 or
 .B wss://
-server without verifying its certificate chain or its host name. Certificates are
-verified against the system trust store by default; this option turns both checks
-off, which is what a server using a self\-signed certificate needs. The connection
-is then encrypted but not authenticated, and so open to interception. Using this
-option with any other kind of target is an error.
+server against the certificates in this file, PEM or a single DER one, instead of the
+system trust store: that of a private certificate authority, or the server's own when
+it is self\-signed. The host name still has to match. Using this option with any other
+kind of target is an error.
+.TP
+.B \-\-verify\-tls=false
+Verify neither the certificate chain nor the host name. The connection is then
+encrypted but not authenticated, and so open to interception.
 .SH CONNECTION TARGET
 The target is a bare
 .IR HOST : PORT ,
@@ -112,17 +159,15 @@ Plain, unencrypted TCP.
 .BI ssl:// HOST : PORT /
 TCP with TLS. The certificate and host name are verified against the system trust
 store unless
-.B \-\-ssl\-insecure
-is given (see
-.B LIMITATIONS
-below).
+.B \-\-verify\-tls
+is given.
 .TP
-.BI ws:// HOST : PORT /
-The xpra WebSocket transport over plain HTTP.
+.BI ws:// HOST [: PORT ]/
+The xpra WebSocket transport over plain HTTP, on port 80 by default.
 .TP
-.BI wss:// HOST : PORT /
-The xpra WebSocket transport over HTTPS. Certificates are verified, and
-.B \-\-ssl\-insecure
+.BI wss:// HOST [: PORT ]/
+The xpra WebSocket transport over HTTPS, on port 443 by default. Certificates are verified, and
+.B \-\-verify\-tls
 applies, as with
 .BR ssl .
 .TP
@@ -161,7 +206,9 @@ binary and no subprocess, for hosts where none is available. That build reads no
 .BR ssh_config (5):
 the host, port and user come from the target only, and there is no
 .BR ProxyJump ,
-host certificate or GSSAPI support. It authenticates with the
+host certificate or GSSAPI support, and
+.B \-\-ssh
+is an error. It authenticates with the
 .BR ssh\-agent (1),
 then the keys under
 .IR ~/.ssh ,
@@ -183,12 +230,15 @@ lookup or xpra socket\-directory discovery. Relative paths and Linux
 abstract\-namespace sockets are not supported. Socket targets are available only
 on the command line, not in the connection dialog.
 .PP
-Any other protocol is rejected. A port is required for every scheme except
-.B ssh
+Any other protocol is rejected. A port is required for
+.B tcp
 and
-.BR socket ;
-.BR ssh ,
-which defaults to 22. For
+.BR ssl ;
+.BR ws ,
+.B wss
+and
+.B ssh
+default to 80, 443 and 22. For
 .B ssh
 the path component is the xpra display number (for example
 .BR ssh://server/100 );
@@ -328,6 +378,18 @@ Passed to
 .B pinentry
 as its terminal name, for the curses variants.
 .TP
+.B XPRA_DESKTOP_SCALING
+How much to scale remote windows up by. By default the client follows the scale
+factor of the primary display, so that on a HiDPI display (200%, say) the session
+runs at half the physical resolution and every window is drawn twice as big \(em the
+size the application was designed for. Set to
+.B off
+to draw one server pixel per screen pixel, or to a factor such as
+.B 1.5
+or
+.B 150%
+to force one.
+.TP
 .B XPRA_MMAP
 Shared memory picture transfers, used when the server runs on the same host: the
 server writes uncompressed pixels into a file the client maps, instead of encoding
@@ -379,10 +441,13 @@ file to check the server's key against, instead of
 .B XPRA_SSH_ACCEPT_NEW_HOST
 Set to
 .B yes
-to accept an unknown host key and record it, for a client that cannot be asked.
-A key that has
+to accept an unknown host key and record it, or to
+.B no
+to refuse it, in both cases without asking. Otherwise the question is asked with
+.BR pinentry (1)
+or, on MS Windows, a message box. A key that has
 .I changed
-is still refused.
+is always refused.
 .SH EXIT STATUS
 The values match those of xpra's own client, so wrapper scripts can treat both the
 same way:
@@ -390,7 +455,7 @@ same way:
 .B 0
 Normal exit: the server said goodbye, the session was ended from this side
 (an interrupt, or the system tray's
-.B Exit
+.B Disconnect
 entry), or the connection dialog was cancelled.
 .TP
 .B 1
@@ -424,18 +489,6 @@ Authentication failed \- usually a wrong password.
 .B 34
 The command line was invalid.
 .SH LIMITATIONS
-.B There is no way to trust a private certificate authority.
-.B ssl
-and
-.B wss
-connections are verified against the system trust store, so a server whose
-certificate is self\-signed, or issued by a CA the system does not already know,
-can only be reached with
-.BR \-\-ssl\-insecure ,
-which skips verification entirely rather than trusting that one certificate. Such
-a connection is encrypted but not authenticated, and is therefore open to
-interception.
-.PP
 Under a native Wayland session, the Wayland protocol does not let a client query or
 set its absolute position on the desktop, and has no equivalent of X11's
 override\-redirect windows. As a result: the server's tooltips, menus and

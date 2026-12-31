@@ -1,11 +1,10 @@
+// src/net/ssh/auth.rs
 // Authentication for the native ssh transport, in OpenSSH's order: the agent first, then the key
 // files under ~/.ssh, then keyboard-interactive, then a plain password.
 //
-// Two rules keep this from misbehaving where the system `ssh` would not. A method the server did
-// not offer is skipped, so a password-only server does not make us read key files it will refuse;
-// and every prompt is asked at most once, because `SshPrompt` is one-shot by contract (see
-// `client/ask.rs`) and asking again would either loop on the same wrong answer or, with pinentry,
-// pester the user for a password the server has already rejected.
+// A method the server did not offer is skipped, so a password-only server does not make us read key
+// files it will refuse. A method is tried once: a password that the server has rejected fails the
+// connection, instead of being offered or asked for again.
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -42,6 +41,9 @@ pub async fn authenticate(handle: &mut Handle<Client>, user: &str, prompt: &SshP
             match agent.0.request_identities().await {
                 Ok(identities) => {
                     for identity in identities {
+                        if !offered.contains(&MethodKind::PublicKey) {
+                            break;
+                        }
                         let name = describe(&identity);
                         tried.push(format!("agent ({name})"));
                         match with_agent(handle, user, &mut agent, &identity).await {
@@ -55,6 +57,10 @@ pub async fn authenticate(handle: &mut Handle<Client>, user: &str, prompt: &SshP
             }
         }
         for path in identity_paths(home().as_deref(), env::var(KEY_ENV).ok().as_deref()) {
+            // a key may have been accepted, and something else be wanted on top of it
+            if !offered.contains(&MethodKind::PublicKey) {
+                break;
+            }
             if !path.exists() {
                 continue;
             }
@@ -84,7 +90,7 @@ pub async fn authenticate(handle: &mut Handle<Client>, user: &str, prompt: &SshP
 
     if offered.contains(&MethodKind::Password) {
         tried.push("password".to_string());
-        if let Some(password) = (prompt.secret)(&format!("{user}'s password")) {
+        if let Some(password) = prompt.secret(&format!("{user}'s password")) {
             match handle.authenticate_password(user, password).await {
                 Ok(AuthResult::Success) => return succeeded("password"),
                 Ok(AuthResult::Failure { .. }) => {}
@@ -118,7 +124,7 @@ fn methods(offered: &MethodSet) -> String {
 fn secret_key(path: &Path, prompt: &SshPrompt) -> Result<PrivateKeyWithHashAlg, String> {
     let key = match load_secret_key(path, None) {
         Err(russh::keys::Error::KeyIsEncrypted) => {
-            let passphrase = (prompt.secret)(&format!("passphrase for {}", path.display()))
+            let passphrase = prompt.secret(&format!("passphrase for {}", path.display()))
                 .ok_or("no passphrase given")?;
             load_secret_key(path, Some(&passphrase)).map_err(|e| e.to_string())?
         }
@@ -135,9 +141,8 @@ async fn interactive(handle: &mut Handle<Client>, user: &str, prompt: &SshPrompt
                      -> Result<Option<MethodSet>, String> {
     let mut response = handle.authenticate_keyboard_interactive_start(user, None).await
         .map_err(|e| format!("ssh authentication failed: {e}"))?;
-    // A server may send any number of info requests, including empty ones (they carry banners), so
-    // this has to loop - but only a handful of times, and only one round may ask for a secret.
-    let mut asked = false;
+    // A server may send any number of info requests, including empty ones (they carry banners), and
+    // can want a one-time code after the password: this has to loop, but only a handful of times.
     for _ in 0..8 {
         match response {
             KeyboardInteractiveAuthResponse::Success => return Ok(None),
@@ -149,12 +154,7 @@ async fn interactive(handle: &mut Handle<Client>, user: &str, prompt: &SshPrompt
                 }
                 let mut answers = Vec::with_capacity(prompts.len());
                 for question in &prompts {
-                    if asked {
-                        return Err("ssh authentication failed: the server asked more than once, \
-                                    and there is only one password to give".to_string());
-                    }
-                    asked = true;
-                    let answer = (prompt.secret)(question.prompt.trim_end())
+                    let answer = prompt.secret(question.prompt.trim_end())
                         .ok_or("ssh authentication failed: no password given")?;
                     answers.push(answer);
                 }
