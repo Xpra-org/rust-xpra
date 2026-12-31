@@ -1901,6 +1901,21 @@ impl XpraClient {
                     dialog.draw();
                 }
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                if let Some(dialog) = self.auth_dialog.as_mut() {
+                    dialog.set_modifiers(modifiers.state());
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(dialog) = self.auth_dialog.as_mut() {
+                    dialog.set_pointer(position);
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if let Some(dialog) = self.auth_dialog.as_mut() {
+                    dialog.handle_mouse(state, button);
+                }
+            }
             WindowEvent::CloseRequested => self.cancel_auth(event_loop),
             // as in the connection dialog: the presses winit synthesizes for keys already held
             // when the window takes focus are not typed input, and would end up in the password.

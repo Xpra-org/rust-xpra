@@ -150,8 +150,8 @@ the *session* password — it answers the server's authentication challenge (see
 without prompting again — and never the ssh password: `ssh` asks for its own credentials on the terminal.
 
 Like the password prompt, the dialog is drawn with the same `winit`/`softbuffer` stack as the rest of the client
-(there is no widget toolkit here — windows are server-rendered pixels), with its text blitted from a bundled
-bitmap font: [Spleen](https://github.com/fcambus/spleen) 8x16, Copyright (c) 2018-2026, Frederic Cambus,
+(there is no widget toolkit here — windows are server-rendered pixels), with its text in Segoe UI on MS
+Windows and in a bundled bitmap font elsewhere: [Spleen](https://github.com/fcambus/spleen) 8x16, Copyright (c) 2018-2026, Frederic Cambus,
 BSD-2-Clause.
 
 Only the `tcp`, `ssl`, `ws`, `wss`, `ssh` and `socket` protocols are supported; any other protocol in the URI is

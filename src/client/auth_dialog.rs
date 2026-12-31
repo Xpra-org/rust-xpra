@@ -3,14 +3,15 @@ use std::rc::Rc;
 
 use log::error;
 use softbuffer::{Context, Surface};
-use winit::dpi::PhysicalSize;
-use winit::event::{ElementState, KeyEvent};
+use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::event::{ElementState, KeyEvent, MouseButton};
 use winit::event_loop::{ActiveEventLoop, OwnedDisplayHandle};
-use winit::keyboard::{Key, NamedKey};
-use winit::window::Window;
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::{CursorIcon, Window};
 
-use super::font;
-use super::paint::outline;
+use super::field::{Field, Kind};
+use super::font::Font;
+use super::paint::{create_centred, outline, Rect, BG, FG, HINT};
 
 // What a key press did to the dialog, reported back to the event loop.
 pub enum DialogAction {
@@ -23,20 +24,24 @@ pub enum DialogAction {
 // client::process_challenge). It is a plain winit window painted through
 // softbuffer - the same stack as XpraWindow - but self-contained: it collects a
 // password and reports Submit/Cancel, and never echoes the typed characters
-// (only a row of '*'). The challenge parameters live on XpraClient, not here.
+// (only a row of bullets). The challenge parameters live on XpraClient, not here.
 pub struct AuthDialog {
     pub window: Rc<Window>,
     surface: Surface<OwnedDisplayHandle, Rc<Window>>,
     framebuffer: Vec<u32>,
     width: u32,
     height: u32,
+    // physical pixels per logical one, which is what the layout in draw() is written in.
+    scale: f64,
+    font: Font, // at `scale`
     prompt: String,
-    password: String,
+    password: Field,
+    modifiers: ModifiersState,
+    // the last pointer position, kept because winit's MouseInput carries no coordinates.
+    pointer: (i32, i32),
+    // the pointer is selecting text.
+    dragging: bool,
 }
-
-const BG: u32 = 0x0020_2020;
-const FG: u32 = 0x00E0_E0E0;
-const HINT: u32 = 0x0090_9090;
 
 impl AuthDialog {
     pub fn new(
@@ -44,15 +49,15 @@ impl AuthDialog {
         context: &Context<OwnedDisplayHandle>,
         prompt: String,
     ) -> Result<Self, String> {
-        let (width, height) = (460u32, 150u32);
         let attrs = Window::default_attributes()
             .with_title("Xpra Authentication")
-            .with_inner_size(PhysicalSize::new(width, height))
+            .with_inner_size(LogicalSize::new(460, 150))
             .with_resizable(false);
-        let window = event_loop
-            .create_window(attrs)
+        let window = create_centred(event_loop, attrs)
             .map_err(|e| format!("failed to create auth dialog window: {e:?}"))?;
         let window = Rc::new(window);
+        let size = window.inner_size();
+        let (width, height) = (size.width.max(1), size.height.max(1));
         let mut surface = Surface::new(context, window.clone())
             .map_err(|e| format!("failed to create auth dialog surface: {e:?}"))?;
         surface
@@ -64,14 +69,33 @@ impl AuthDialog {
             framebuffer: vec![BG; (width * height) as usize],
             width,
             height,
+            scale: 1.0,
+            font: Font::new(1.0),
             prompt,
-            password: String::new(),
+            password: Field::new(Kind::Password, ""),
+            modifiers: ModifiersState::empty(),
+            pointer: (-1, -1),
+            dragging: false,
         };
         dialog.draw();
         Ok(dialog)
     }
 
+    fn px(&self, logical: i32) -> i32 {
+        (logical as f64 * self.scale).round() as i32
+    }
+
+    fn field_rect(&self) -> Rect {
+        let margin = self.px(12);
+        Rect { x: margin, y: self.px(56), w: self.width as i32 - 2 * margin, h: self.px(26) }
+    }
+
     pub fn draw(&mut self) {
+        let scale = self.window.scale_factor().max(0.1);
+        if scale != self.scale {
+            self.scale = scale;
+            self.font = Font::new(scale);
+        }
         // the compositor may hand us a different (e.g. HiDPI-scaled) inner size
         // than requested; keep the framebuffer/surface matched to it so present()
         // never has to skip - see window::draw_screen for the same guard.
@@ -90,23 +114,17 @@ impl AuthDialog {
             *px = BG;
         }
         // the prompt (a long one - the server names the user in it - is clipped at the edge):
-        font::blit_str(&mut self.framebuffer, fbw, 12, 16, 1, &self.prompt, FG);
-        // password field outline + one '*' per typed character (never the text):
-        let (fx, fy) = (12i32, 56i32);
-        let (fwid, fhei) = (self.width as i32 - 24, 26i32);
-        outline(&mut self.framebuffer, fbw, fx, fy, fwid, fhei, FG);
-        let mask = "*".repeat(self.password.chars().count());
-        font::blit_str(&mut self.framebuffer, fbw, fx + 8, fy + 5, 1, &mask, FG);
+        let (margin, prompt_y) = (self.px(12), self.px(16));
+        self.font.draw(&mut self.framebuffer, fbw, margin, prompt_y, &self.prompt, FG);
+        // password field outline + one bullet per typed character (never the text):
+        let rect = self.field_rect();
+        outline(&mut self.framebuffer, fbw, rect.x, rect.y, rect.w, rect.h, FG);
+        let (pad, line_h) = (self.px(8), self.font.height());
+        let area = Rect { x: rect.x + pad, y: rect.y + (rect.h - line_h) / 2, w: rect.w - 2 * pad, h: line_h };
+        self.password.draw(&mut self.framebuffer, fbw, &self.font, &area, true, "");
         // hint line along the bottom:
-        font::blit_str(
-            &mut self.framebuffer,
-            fbw,
-            12,
-            self.height as i32 - 26,
-            1,
-            "Enter = OK     Esc = cancel",
-            HINT,
-        );
+        let hint_y = self.height as i32 - self.px(26);
+        self.font.draw(&mut self.framebuffer, fbw, margin, hint_y, "Enter = OK     Esc = cancel", HINT);
         self.present();
     }
 
@@ -127,6 +145,31 @@ impl AuthDialog {
         }
     }
 
+    pub fn set_modifiers(&mut self, modifiers: ModifiersState) {
+        self.modifiers = modifiers;
+    }
+
+    pub fn set_pointer(&mut self, position: PhysicalPosition<f64>) {
+        self.pointer = (position.x as i32, position.y as i32);
+        if self.dragging {
+            self.password.drag(self.pointer.0);
+            self.draw();
+            return;
+        }
+        let over_text = self.field_rect().contains(self.pointer);
+        self.window.set_cursor(if over_text { CursorIcon::Text } else { CursorIcon::Default });
+    }
+
+    pub fn handle_mouse(&mut self, state: ElementState, button: MouseButton) {
+        if button != MouseButton::Left {
+            return;
+        }
+        self.dragging = state == ElementState::Pressed
+            && self.field_rect().contains(self.pointer)
+            && self.password.press(self.pointer.0, self.modifiers.shift_key());
+        self.draw();
+    }
+
     pub fn handle_key(&mut self, event: &KeyEvent) -> DialogAction {
         if event.state != ElementState::Pressed {
             return DialogAction::None;
@@ -134,17 +177,8 @@ impl AuthDialog {
         match &event.logical_key {
             Key::Named(NamedKey::Enter) => return DialogAction::Submit,
             Key::Named(NamedKey::Escape) => return DialogAction::Cancel,
-            Key::Named(NamedKey::Backspace) => {
-                self.password.pop();
-            }
-            _ => {
-                if let Some(text) = &event.text {
-                    for c in text.chars() {
-                        if !c.is_control() {
-                            self.password.push(c);
-                        }
-                    }
-                }
+            key => {
+                self.password.handle_key(key, event.text.as_deref(), self.modifiers);
             }
         }
         self.draw();
@@ -152,6 +186,6 @@ impl AuthDialog {
     }
 
     pub fn into_password(self) -> String {
-        self.password
+        self.password.text()
     }
 }
