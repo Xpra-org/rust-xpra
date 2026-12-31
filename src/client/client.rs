@@ -35,7 +35,7 @@ use xpra::exit_codes::ExitCode;
 use xpra::net::serde::VERSION_KEY_STR;
 use xpra::{CLIENT_VERSION, MIN_PROTOCOL_VERSION};
 use xpra::net::connection::Connection;
-use xpra::net::io::{write_packet, read_packet};
+use xpra::net::io::{write_packet, read_first_packet, read_packet};
 use xpra::net::serde::parse_packet;
 use xpra::net::packet::{
     Packet, yaml_bytes, yaml_hash, yaml_hash_bool, yaml_hash_str, yaml_hash_strings, yaml_i32,
@@ -1382,9 +1382,16 @@ impl XpraClient {
     pub fn start_read_loop(&mut self) {
         let proxy = self.proxy.clone();
         let mut stream = self.stream.try_clone().unwrap();
+        // the remote login scripts can print something ahead of the packets
+        let mut skip_text = matches!(self.stream, Connection::Ssh(_));
         thread::Builder::new().name("reader".to_string()).spawn(move || loop {
             let t0 = Instant::now();
-            let raw = match read_packet(&mut stream) {
+            let result = if std::mem::take(&mut skip_text) {
+                read_first_packet(&mut stream)
+            } else {
+                read_packet(&mut stream)
+            };
+            let raw = match result {
                 Ok(raw) => raw,
                 Err(e) => {
                     // the server closed the connection (or died): hand the reason to the UI
