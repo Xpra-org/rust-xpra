@@ -33,9 +33,10 @@
 // inherited so any such prompts/errors are visible if the client was launched
 // from a terminal.
 use std::io::{self, Read, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 // How to run the ssh side of an `ssh://` connection: both options only mean
 // something there, so they travel together.
@@ -78,14 +79,11 @@ pub fn connect(address: &str, username: Option<&str>, display: &str, settings: &
     let stdin = child.stdin.take().expect("ssh stdin was piped");
     let stdout = child.stdout.take().expect("ssh stdout was piped");
 
-    // `Child::drop` neither kills nor waits on the process; reap it in the
-    // background once it exits (when the pipes are closed / ssh disconnects)
-    // so it doesn't linger as a zombie for the rest of this client's runtime.
-    thread::spawn(move || {
-        let _ = child.wait();
-    });
-
-    Ok(SshStream { stdin: Arc::new(Mutex::new(stdin)), stdout: Arc::new(Mutex::new(stdout)) })
+    Ok(SshStream {
+        stdin: Arc::new(Mutex::new(stdin)),
+        stdout: Arc::new(Mutex::new(stdout)),
+        child: Arc::new(Mutex::new(child)),
+    })
 }
 
 // The script is one `sh -c` argument, so every quote inside it is escaped again on the
@@ -245,6 +243,19 @@ mod tests {
         assert!(!is_plink("plinker"));
     }
 
+    // a shell stands in for ssh: our own arguments follow the script, and are ignored
+    fn stand_in(script: &str) -> SshStream {
+        let command = if cfg!(windows) { split(&format!("cmd /c {script} & rem")) } else { split(&format!("sh -c '{script}'")) };
+        connect("node:22", None, "3", &Settings { command: Some(command), remote_xpra: None }).unwrap()
+    }
+
+    #[test]
+    fn the_status_ssh_ended_with_is_kept() {
+        for code in [0, 1, 255] {
+            assert_eq!(stand_in(&format!("exit {code}")).exit_status().unwrap().code(), Some(code));
+        }
+    }
+
     #[test]
     fn settings_are_set_by_either_option() {
         assert!(!Settings::default().is_set());
@@ -264,11 +275,28 @@ mod tests {
 pub struct SshStream {
     stdin: Arc<Mutex<ChildStdin>>,
     stdout: Arc<Mutex<ChildStdout>>,
+    // kept for its exit status
+    child: Arc<Mutex<Child>>,
 }
 
 impl SshStream {
     pub fn try_clone(&self) -> io::Result<Self> {
-        Ok(SshStream { stdin: self.stdin.clone(), stdout: self.stdout.clone() })
+        Ok(self.clone())
+    }
+
+    // What ssh ended with, to be asked when the stream has failed: its pipes close a moment
+    // before the process is gone, hence the wait. `None` if it is still running.
+    pub fn exit_status(&self) -> Option<ExitStatus> {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if let Ok(Some(status)) = self.child.lock().unwrap().try_wait() {
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 

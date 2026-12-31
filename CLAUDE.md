@@ -135,8 +135,8 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     their own `Arc<Mutex<_>>` purely so `try_clone()` can hand the reader thread its own handle; unlike
     `SharedTlsStream` these two mutexes are never actually contended, since stdin and stdout are independent pipes
     (only the UI thread ever locks `stdin`, only the reader thread ever locks `stdout`). The spawned `Child` is
-    moved into a dedicated reaper thread that blocks on `child.wait()`, since `Child::drop` neither kills nor
-    waits on the process and would otherwise leave a zombie once ssh exits. Authentication must not require
+    kept for its exit status, which is what a failed ssh is reported with (`XpraClient::why_lost`): the pipes only
+    tell that they closed. Authentication must not require
     interactive stdin (it carries the xpra protocol); host-key/password prompts still work since OpenSSH reads
     those from the controlling terminal, not stdin — ssh's stderr is inherited so such prompts/errors are visible.
   - `net/io.rs`: packet framing over a `Connection` — 8-byte header (`'P'` magic, flags byte where bit 2 must be

@@ -200,6 +200,9 @@ not require interactive input on stdin (stdin carries the xpra protocol, not a t
 via an ssh-agent or a passphrase-less key; host-key confirmation and password prompts still work normally since
 OpenSSH reads those from the controlling terminal, not stdin.
 
+When `ssh` fails before there is a session, the client exits with status `8` and logs the status `ssh` ended with;
+the reason is in what `ssh` itself writes to stderr.
+
 ## System tray
 
 On MS Windows the client puts an icon in the notification area for as long as it is connected. Right-clicking it

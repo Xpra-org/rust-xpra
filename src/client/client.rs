@@ -633,12 +633,13 @@ fn read_mmap_pixels(packet: &Packet, area: &MmapArea, options: Option<&Yaml>,
     area.read_image(chunks, w, h, rowstride)
 }
 
+const CLOSED: &str = "connection closed by the server";
+
 fn connection_error(e: &io::Error) -> String {
     match e.kind() {
         // what a killed server looks like: the socket closed mid-packet (or between packets),
         // and "failed to fill whole buffer" is not a helpful thing to show the user.
-        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset =>
-            "connection closed by the server".to_string(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => CLOSED.to_string(),
         _ => e.to_string(),
     }
 }
@@ -826,11 +827,25 @@ impl XpraClient {
         event_loop.exit();
     }
 
-    // losing the connection before the session is up means we never had a usable server
-    // (wrong port, not an xpra server, rejected before `startup-complete`, ...), which xpra
-    // reports as `CONNECTION_FAILED` rather than `CONNECTION_LOST`.
-    fn connection_lost_code(&self) -> ExitCode {
-        if self.startup_complete { ExitCode::ConnectionLost } else { ExitCode::ConnectionFailed }
+    // What to exit with, and why, once the connection has failed with this error. Losing it
+    // before the session is up means we never had a usable server (wrong port, not an xpra
+    // server, rejected before `startup-complete`, ...), which xpra reports as `CONNECTION_FAILED`
+    // rather than `CONNECTION_LOST` - or as `SSH_FAILURE`, when it is ssh that failed. All its
+    // pipes can tell is that they closed; the status it ended with says more.
+    fn why_lost(&self, error: String) -> (ExitCode, String) {
+        let exit_code = if self.startup_complete { ExitCode::ConnectionLost } else { ExitCode::ConnectionFailed };
+        let Connection::Ssh(ssh) = &self.stream else {
+            return (exit_code, error);
+        };
+        let Some(status) = ssh.exit_status() else {
+            return (exit_code, error);
+        };
+        let ended = match status.code() {
+            Some(code) => format!("ssh exited with status {code}"),
+            None => format!("ssh ended: {status}"),
+        };
+        let exit_code = if self.startup_complete || status.success() { exit_code } else { ExitCode::SshFailure };
+        (exit_code, if error == CLOSED { ended } else { format!("{ended}, {error}") })
     }
 
     // Send our `hello`. `reply` is `Some((challenge_response, client_salt))` on the second hello,
@@ -1372,9 +1387,10 @@ impl XpraClient {
             // the server went away mid-write (broken pipe / reset): shut down cleanly rather
             // than panicking. The reader thread may not have noticed yet, so tell the UI thread
             // ourselves - `user_event` is the only place that can reach the `ActiveEventLoop`.
-            error!("failed to send packet to the server: {}", e);
-            self.exit_code = Some(self.connection_lost_code());
-            let _ = self.proxy.send_event(client_packet("connection-lost", &e.to_string()));
+            let (exit_code, reason) = self.why_lost(e.to_string());
+            error!("failed to send packet to the server: {}", reason);
+            self.exit_code = Some(exit_code);
+            let _ = self.proxy.send_event(client_packet("connection-lost", &reason));
         }
     }
 
@@ -1704,10 +1720,12 @@ impl XpraClient {
                 // synthesized locally (see `client_packet`): the write path has already logged
                 // the error that got it here, so only log if this is the first we hear of it.
                 if self.exit_code.is_none() {
-                    warn!("connection lost: {}", p.get_str(1));
+                    let (exit_code, reason) = self.why_lost(p.get_str(1));
+                    warn!("connection lost: {}", reason);
+                    self.quit(event_loop, exit_code);
+                } else {
+                    event_loop.exit();
                 }
-                let exit_code = self.connection_lost_code();
-                self.quit(event_loop, exit_code);
             }
             "invalid-packet" => {
                 error!("invalid packet received: {}", p.get_str(1));
