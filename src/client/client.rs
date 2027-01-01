@@ -97,7 +97,7 @@ fn clipboard_data_text(data: &Yaml) -> Option<String> {
 }
 
 #[derive(Debug, Default, PartialEq)]
-struct WindowSizeConstraints {
+pub struct WindowSizeConstraints {
     minimum: Option<(u32, u32)>,
     maximum: Option<(u32, u32)>,
     increment: Option<(u32, u32)>,
@@ -1349,8 +1349,10 @@ impl XpraClient {
     // properties, window state and pointer data all moved into one dict, keyed by name, and every
     // key is optional (xpra server/subsystem/window.py _process_window_configure). We have a
     // geometry to report and, when we can place its origin on a local monitor, the monitor-relative
-    // form of that origin - omitting "state"/"properties" is the same as the empty dicts the old
-    // packet had to carry.
+    // form of that origin - omitting "properties" is the same as the empty dict the old packet had
+    // to carry. The state tells an application that draws its own title bar whether its button is
+    // to maximize or to restore. It is only sent when it is news to the server, which sends every
+    // change back: two of them on their way at once would chase each other for good.
     // `resize-counter` echoes the last counter the server sent for this window (see
     // `update_resize_counter`), which is how it tells a configure sent *before* we received its
     // latest `window-move-resize` / `window-resized`: such a geometry is ignored rather than
@@ -1363,8 +1365,13 @@ impl XpraClient {
         if let Some(monitor) = self.window_monitor_descriptor(wid, x, y) {
             config["monitor"] = monitor;
         }
-        if let Some(window) = self.windows.get(&wid) {
+        if let Some(window) = self.windows.get_mut(&wid) {
             config["resize-counter"] = json!(window.resize_counter);
+            let maximized = window.window.is_maximized();
+            if maximized != window.maximized {
+                window.maximized = maximized;
+                config["state"] = json!({ "maximized": maximized });
+            }
         }
         let packet = json!(["window-configure", wid, config]);
         self.write_json(packet);
@@ -2786,6 +2793,11 @@ impl XpraClient {
         let h = packet.get_u32(5);
         let s = window.scale();
         update_resize_counter(window, packet, 6);
+        // The server may only be confirming what we told it. To move or resize a window, even to
+        // where it is, winit would end its maximized state.
+        if window.get_geometry() == (x, y, w, h) {
+            return;
+        }
 
         if let Some(outer) = window.to_outer_position(scaling::to_local(x, s), scaling::to_local(y, s)) {
             window.window.set_outer_position(outer);
@@ -2812,6 +2824,11 @@ impl XpraClient {
         let h = packet.get_u32(3);
         let s = window.scale();
         update_resize_counter(window, packet, 4);
+        // as in `process_window_move_resize`
+        let (_, _, width, height) = window.get_geometry();
+        if (width, height) == (w, h) {
+            return;
+        }
         let size = PhysicalSize::new(scaling::to_local_size(w, s), scaling::to_local_size(h, s));
         let _ = window.window.request_inner_size(size);
     }
@@ -3326,6 +3343,27 @@ impl XpraClient {
         self.x11_hints.get_or_init(X11Hints::new).as_ref()
     }
 
+    // Apply the size constraints that are waiting, if any. They have to wait while the window is
+    // maximized: winit resizes it to have it obey them, and on Windows that ends the maximized
+    // state of one without decorations. An application that draws its own title bar often has other
+    // limits when maximized, so they come right then.
+    fn apply_size_constraints(window: &mut XpraWindow) {
+        if window.window.is_maximized() {
+            return;
+        }
+        let Some(constraints) = window.constraints.take() else {
+            return;
+        };
+        let s = window.scale();
+        let local = |(w, h): (u32, u32)| PhysicalSize::new(scaling::to_local_size(w, s), scaling::to_local_size(h, s));
+        window.window.set_min_inner_size(constraints.minimum.map(local));
+        window.window.set_max_inner_size(constraints.maximum.map(local));
+        window.window.set_resize_increments(constraints.increment.map(local));
+        let fixed_size = constraints.minimum.is_some()
+            && constraints.minimum == constraints.maximum;
+        window.window.set_resizable(!window.override_redirect && !fixed_size);
+    }
+
     fn apply_window_metadata(window: &mut XpraWindow, update: WindowMetadataUpdate) {
         if let Some(title) = update.title {
             window.set_title(title);
@@ -3333,15 +3371,9 @@ impl XpraClient {
         if let Some(decorations) = update.decorations {
             window.window.set_decorations(decorations && !window.override_redirect);
         }
-        if let Some(constraints) = update.size_constraints {
-            let s = window.scale();
-            let local = |(w, h): (u32, u32)| PhysicalSize::new(scaling::to_local_size(w, s), scaling::to_local_size(h, s));
-            window.window.set_min_inner_size(constraints.minimum.map(local));
-            window.window.set_max_inner_size(constraints.maximum.map(local));
-            window.window.set_resize_increments(constraints.increment.map(local));
-            let fixed_size = constraints.minimum.is_some()
-                && constraints.minimum == constraints.maximum;
-            window.window.set_resizable(!window.override_redirect && !fixed_size);
+        if update.size_constraints.is_some() {
+            window.constraints = update.size_constraints;
+            Self::apply_size_constraints(window);
         }
         if let Some(fullscreen) = update.fullscreen {
             window.window.set_fullscreen(
@@ -3349,6 +3381,7 @@ impl XpraClient {
             );
         }
         if let Some(maximized) = update.maximized {
+            window.maximized = maximized;
             window.window.set_maximized(maximized);
         }
         if let Some(iconic) = update.iconic {
@@ -3476,6 +3509,7 @@ impl XpraClient {
                     }
                     let size = window.window.inner_size();
                     window.resize(size.width, size.height);
+                    Self::apply_size_constraints(window);
                     let (x, y, w, h) = window.get_geometry();
                     debug!("updated window geometry: {:?},{:?},{:?},{:?}", x, y, w, h);
                     self.send_window_configure(wid, x, y, w, h);

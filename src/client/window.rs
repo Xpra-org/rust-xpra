@@ -9,6 +9,7 @@ use winit::dpi::PhysicalPosition;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
+use super::client::WindowSizeConstraints;
 use super::scaling;
 
 
@@ -55,6 +56,10 @@ pub struct XpraWindow {
     // server/source/window.py). Not 0: the server reads that as "this client does not use the
     // counters" and never considers its configures stale.
     pub resize_counter: u64,
+    // what the server knows, see client.rs `send_window_configure`
+    pub maximized: bool,
+    // to be applied once the window is not maximized, see client.rs `apply_size_constraints`
+    pub constraints: Option<WindowSizeConstraints>,
     // Regions of the *surface* to rewrite since the last present, and the damage of the frames
     // before it: softbuffer hands back a recycled buffer holding the pixels we presented `age`
     // frames ago, so a partial copy has to replay the damage of those frames to catch it up.
@@ -103,6 +108,8 @@ impl XpraWindow {
             paint_debug: cfg!(debug_assertions),
             last_cursor: (0, 0),
             resize_counter: 1,
+            maximized: false,
+            constraints: None,
             dirty: Vec::new(),
             history: VecDeque::new(),
             zero_age_streak: 0,
