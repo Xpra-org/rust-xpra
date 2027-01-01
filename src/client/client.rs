@@ -504,6 +504,8 @@ pub struct XpraClient {
     // through winit and must be explicitly released on pointer-ungrab or before that window is
     // destroyed.
     pub pointer_grabbed: Option<u64>,
+    // whether a mouse button is held down, see `process_initiate_moveresize`
+    button_held: bool,
     // the in-app password prompt shown when a server sends a `challenge` and no pinentry is
     // available (see process_challenge); `None` when we are not prompting.
     pub auth_dialog: Option<AuthDialog>,
@@ -810,6 +812,7 @@ impl XpraClient {
             unscaled_origin: (0, 0),
             modifier_names: HashMap::new(),
             pointer_grabbed: None,
+            button_held: false,
             auth_dialog: None,
             dock_visible: None,
             #[cfg(target_os = "linux")]
@@ -2823,7 +2826,9 @@ impl XpraClient {
     // `direction` reuses the _NET_WM_MOVERESIZE integer constants; the keyboard-initiated ones
     // (9/10) and cancel (11) have no winit equivalent and are ignored. These only take effect
     // while the initiating pointer button is still held (the WM adopts the pointer grab), so a
-    // request whose grab has already been released gets silently dropped by the WM.
+    // request whose grab has already been released gets silently dropped by the WM. On Windows such
+    // a late request must not even be passed on: winit waits for the end of a drag that never
+    // started, and ignores every later one.
     fn process_initiate_moveresize(&mut self, packet: &Packet) {
         let wid = packet.get_u64(1);
         let direction = packet.get_u32(4);
@@ -2850,6 +2855,10 @@ impl XpraClient {
                 return;
             }
         };
+        if !self.button_held {
+            debug!("the button was released before the initiate-moveresize for window {:#x} arrived", wid);
+            return;
+        }
         let result = match resize {
             Some(dir) => window.window.drag_resize_window(dir),
             None => window.window.drag_window(),
@@ -3498,6 +3507,7 @@ impl XpraClient {
                 if let (Some(button), Some(window)) = (xpra_button, self.windows.get(&wid)) {
                     let pressed = state == ElementState::Pressed;
                     let (x, y) = window.last_cursor;
+                    self.button_held = pressed;
                     self.send_pointer_button(wid, button, pressed, x, y);
                 }
             }
