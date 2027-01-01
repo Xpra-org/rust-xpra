@@ -27,7 +27,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::monitor::MonitorHandle;
 use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::window::{
-    CursorGrabMode, CursorIcon, CustomCursor, Fullscreen, Icon, ResizeDirection, Window,
+    Cursor, CursorGrabMode, CursorIcon, CustomCursor, Fullscreen, Icon, ResizeDirection, Window,
     UserAttentionType, WindowId, WindowLevel,
 };
 
@@ -38,7 +38,7 @@ use xpra::net::connection::Connection;
 use xpra::net::io::{write_packet, read_first_packet, read_packet};
 use xpra::net::serde::parse_packet;
 use xpra::net::packet::{
-    Packet, yaml_bytes, yaml_hash, yaml_hash_bool, yaml_hash_str, yaml_hash_strings, yaml_i32,
+    Packet, yaml_bytes, yaml_hash, yaml_hash_bool, yaml_hash_str, yaml_hash_strings, yaml_i32, yaml_u32,
     yaml_str,
 };
 use xpra::net::rand::secure_hex;
@@ -51,11 +51,13 @@ use super::audio::{
     AUDIO_CAPABILITIES_PACKET, CODEC,
 };
 use super::clipboard::start_clipboard_loop;
+use super::cursor;
 use super::draw_decoder;
 use super::keymap;
 use super::link::{self, Counted, Limits, Link, Pulse, Silence};
 use super::mmap::{self, MmapArea};
 use super::pinentry::{find_pinentry, spawn_pinentry};
+use super::place::Area;
 use super::dock;
 use super::remote_logging::LogSink;
 use super::scaling;
@@ -96,7 +98,7 @@ fn clipboard_data_text(data: &Yaml) -> Option<String> {
 }
 
 #[derive(Debug, Default, PartialEq)]
-struct WindowSizeConstraints {
+pub struct WindowSizeConstraints {
     minimum: Option<(u32, u32)>,
     maximum: Option<(u32, u32)>,
     increment: Option<(u32, u32)>,
@@ -365,6 +367,11 @@ fn display_scale(event_loop: &ActiveEventLoop) -> f64 {
     scaling::session_scale(setting.as_deref(), monitor.map(|m| m.scale_factor()))
 }
 
+// The resolution the server says its applications already draw for, if it is one that does that.
+fn drawn_dpi(hello: &Yaml) -> Option<u32> {
+    Some(yaml_u32(yaml_hash(yaml_hash(hello, "display")?, "screen-dpi")?)).filter(|dpi| *dpi >= 96)
+}
+
 // The monitor-relative form of an absolute point, as xpra's `MonitorLayout.relative_position`
 // computes it (xpra util/screen.py): the index of the monitor the point falls in, and the point
 // rebased against that monitor's top-left corner. `None` when no monitor contains it - which
@@ -470,7 +477,7 @@ pub struct XpraClient {
     // the current pointer cursor (xpra sends one cursor for the whole session, not per-window);
     // kept so it can be applied to windows created after the last "cursor" packet. `None` = the
     // platform default cursor.
-    pub current_cursor: Option<CustomCursor>,
+    pub current_cursor: Option<Cursor>,
     // the local monitors and the total size of the display area they span (in physical pixels),
     // both sent to the server in `hello` - see `local_monitors` / `total_display_size` and
     // `send_hello`. Filled in from `resumed`, which is the first callback that hands us an
@@ -486,6 +493,10 @@ pub struct XpraClient {
     // physical pixels per server pixel, for the whole session (client/scaling.rs). Measured with
     // the monitors, and 1 until then.
     pub scale: f64,
+    // what `scale` was before the server had its say (see `process_hello`), and the top left corner
+    // of the monitors in physical pixels: what the hello offers a server that can use them.
+    pub screen_scale: f64,
+    pub unscaled_origin: (i32, i32),
     // keysym -> the X11 modifier it is bound to on the server ("Super_L" -> "mod4"), read out of
     // the server's hello - see `parse_modifier_keysyms`. Empty until then, and empty for a server
     // that sends neither map, which is what the fallbacks in `get_modifier_state` are for.
@@ -494,6 +505,8 @@ pub struct XpraClient {
     // through winit and must be explicitly released on pointer-ungrab or before that window is
     // destroyed.
     pub pointer_grabbed: Option<u64>,
+    // whether a mouse button is held down, see `process_initiate_moveresize`
+    button_held: bool,
     // the in-app password prompt shown when a server sends a `challenge` and no pinentry is
     // available (see process_challenge); `None` when we are not prompting.
     pub auth_dialog: Option<AuthDialog>,
@@ -796,8 +809,11 @@ impl XpraClient {
             desktop_size: None,
             keyboard_layout: keymap::local_layout(),
             scale: 1.0,
+            screen_scale: 1.0,
+            unscaled_origin: (0, 0),
             modifier_names: HashMap::new(),
             pointer_grabbed: None,
+            button_held: false,
             auth_dialog: None,
             dock_visible: None,
             #[cfg(target_os = "linux")]
@@ -992,6 +1008,11 @@ impl XpraClient {
         if let Some((w, h)) = self.desktop_size {
             display_caps["desktop_size"] = json!([w, h]);
         }
+        // how much we enlarge the windows, for a server that would rather have its applications
+        // draw them larger, which is sharper. Its hello says so (`process_hello`); xpra's own
+        // server ignores both.
+        display_caps["screen-dpi"] = json!(scaling::dpi(self.screen_scale));
+        display_caps["unscaled-origin"] = json!([self.unscaled_origin.0, self.unscaled_origin.1]);
         // ... and its breakdown into individual monitors. An X11 server whose dummy driver has
         // RandR 1.6 goes one better than resizing: it reproduces this layout as real virtual
         // monitors (`mirror_client_monitor_layout` -> `set_crtc_config`, xpra
@@ -1123,7 +1144,8 @@ impl XpraClient {
             "user": env::var("USER").unwrap_or("".into()),
             "username": username,
             "hostname": env::var("HOSTNAME").unwrap_or("".into()),
-            "uuid": machine_uid::get().unwrap(),
+            // empty is what the server takes for a client without one: a container, say, has no machine id
+            "uuid": machine_uid::get().unwrap_or_default(),
         }]);
         if let Some((response, client_salt)) = reply {
             // both are ASCII (response is hex; we deliberately use a hex client_salt too) so they
@@ -1329,8 +1351,10 @@ impl XpraClient {
     // properties, window state and pointer data all moved into one dict, keyed by name, and every
     // key is optional (xpra server/subsystem/window.py _process_window_configure). We have a
     // geometry to report and, when we can place its origin on a local monitor, the monitor-relative
-    // form of that origin - omitting "state"/"properties" is the same as the empty dicts the old
-    // packet had to carry.
+    // form of that origin - omitting "properties" is the same as the empty dict the old packet had
+    // to carry. The state tells an application that draws its own title bar whether its button is
+    // to maximize or to restore. It is only sent when it is news to the server, which sends every
+    // change back: two of them on their way at once would chase each other for good.
     // `resize-counter` echoes the last counter the server sent for this window (see
     // `update_resize_counter`), which is how it tells a configure sent *before* we received its
     // latest `window-move-resize` / `window-resized`: such a geometry is ignored rather than
@@ -1343,8 +1367,13 @@ impl XpraClient {
         if let Some(monitor) = self.window_monitor_descriptor(wid, x, y) {
             config["monitor"] = monitor;
         }
-        if let Some(window) = self.windows.get(&wid) {
+        if let Some(window) = self.windows.get_mut(&wid) {
             config["resize-counter"] = json!(window.resize_counter);
+            let maximized = window.window.is_maximized();
+            if maximized != window.maximized {
+                window.maximized = maximized;
+                config["state"] = json!({ "maximized": maximized });
+            }
         }
         let packet = json!(["window-configure", wid, config]);
         self.write_json(packet);
@@ -2089,12 +2118,23 @@ impl XpraClient {
         self.quit(event_loop, ExitCode::AuthenticationFailed);
     }
 
+    fn measure_display(&mut self, event_loop: &ActiveEventLoop, scale: f64) {
+        self.scale = scale;
+        self.monitors = local_monitors(event_loop, scale);
+        self.desktop_size = total_display_size(&self.monitors);
+    }
+
     fn process_hello(&mut self, event_loop: &ActiveEventLoop, hello: &Yaml) {
         self.process_mmap_caps(event_loop, hello);
         // How this server's keymap names its modifiers, so that the ones we report are the names
         // it can turn back into keys - see `get_modifier_state`.
         self.modifier_names = parse_modifier_keysyms(hello);
         debug!("server modifier map: {:?}", self.modifier_names);
+        // before there is any window: the server's applications already draw this much larger
+        if let Some(dpi) = drawn_dpi(hello) {
+            self.measure_display(event_loop, scaling::remaining(self.screen_scale, dpi));
+            info!("the server draws at {dpi} dpi, scaling windows by {}", self.scale);
+        }
         match &hello {
             Yaml::Hash(hash) => {
                 let version_key: Yaml = Yaml::String(VERSION_KEY_STR.to_string());
@@ -2640,6 +2680,10 @@ impl XpraClient {
         {
             use winit::platform::windows::WindowAttributesExtWindows;
             attrs = attrs.with_skip_taskbar(metadata.skip_taskbar.unwrap_or(false));
+            // the application does not know of the taskbar, which would cover a menu that opens there
+            if override_redirect {
+                attrs = attrs.with_window_level(WindowLevel::AlwaysOnTop);
+            }
         }
         // X11 has no attribute for most hints, so they are set on the window by hand - before it
         // is mapped, since that is when the window manager decides how to place and decorate it
@@ -2720,14 +2764,12 @@ impl XpraClient {
         // once the window does. On a reparenting X11 window manager the frame is not there yet
         // either, which leaves the offset at zero and this a no-op - the `Moved` event that
         // follows the reparenting is what reports the real origin there.
-        // ... and then kept on screen: the correction above moves the frame up by the height
-        // of the title bar, which for a window the server placed at the top of its virtual
-        // screen puts that title bar - the only handle the window has - out of reach.
-        if decorated {
-            if let Some(outer) = xpra_window.to_outer_position(px, py) {
-                xpra_window.window.set_outer_position(xpra_window.on_screen_position(outer));
-            }
-        }
+        // `put` also keeps all of it in view, which the server cannot, so it is told where that is.
+        xpra_window.minimum = metadata.size_constraints.as_ref().and_then(|constraints| constraints.minimum);
+        let (x, y, w, h) = match override_redirect {
+            true => (x, y, w, h),
+            false => xpra_window.put((x, y, w, h)),
+        };
         Self::apply_window_metadata(&mut xpra_window, metadata);
         xpra_window.mapped = true;
         self.id_map.insert(window.id(), wid);
@@ -2753,16 +2795,15 @@ impl XpraClient {
         };
         let w = packet.get_u32(4);
         let h = packet.get_u32(5);
-        let s = window.scale();
         update_resize_counter(window, packet, 6);
-
-        if let Some(outer) = window.to_outer_position(scaling::to_local(x, s), scaling::to_local(y, s)) {
-            window.window.set_outer_position(outer);
-        } else {
-            debug!("window {:#x}: absolute positioning is not supported on this platform (Wayland)", wid);
+        // The server may only be confirming what we told it. To move or resize a window, even to
+        // where it is, winit would end its maximized state.
+        if window.get_geometry() == (x, y, w, h) {
+            return;
         }
-        let size = PhysicalSize::new(scaling::to_local_size(w, s), scaling::to_local_size(h, s));
-        let _ = window.window.request_inner_size(size);
+
+        let placed = window.change((x, y, w, h));
+        self.correct_geometry(wid, (x, y, w, h), placed);
     }
 
     // ["window-resized", wid, w, h, resize_counter]
@@ -2779,10 +2820,24 @@ impl XpraClient {
         };
         let w = packet.get_u32(2);
         let h = packet.get_u32(3);
-        let s = window.scale();
         update_resize_counter(window, packet, 4);
-        let size = PhysicalSize::new(scaling::to_local_size(w, s), scaling::to_local_size(h, s));
-        let _ = window.window.request_inner_size(size);
+        // as in `process_window_move_resize`
+        let (x, y, width, height) = window.get_geometry();
+        if (width, height) == (w, h) {
+            return;
+        }
+        let placed = window.change((x, y, w, h));
+        self.correct_geometry(wid, (x, y, w, h), placed);
+    }
+
+    // Tells the server where a window went when that is not where the application wanted it. There is
+    // no event to do it when that is where the window already was.
+    fn correct_geometry(&mut self, wid: u64, wanted: Area, placed: Area) {
+        if placed != wanted {
+            debug!("window {:#x}: {:?} is not all in view, it goes to {:?}", wid, wanted, placed);
+            let (x, y, w, h) = placed;
+            self.send_window_configure(wid, x, y, w, h);
+        }
     }
 
     // ["initiate-moveresize", wid, x_root, y_root, direction, button, source_indication]
@@ -2795,7 +2850,9 @@ impl XpraClient {
     // `direction` reuses the _NET_WM_MOVERESIZE integer constants; the keyboard-initiated ones
     // (9/10) and cancel (11) have no winit equivalent and are ignored. These only take effect
     // while the initiating pointer button is still held (the WM adopts the pointer grab), so a
-    // request whose grab has already been released gets silently dropped by the WM.
+    // request whose grab has already been released gets silently dropped by the WM. On Windows such
+    // a late request must not even be passed on: winit waits for the end of a drag that never
+    // started, and ignores every later one.
     fn process_initiate_moveresize(&mut self, packet: &Packet) {
         let wid = packet.get_u64(1);
         let direction = packet.get_u32(4);
@@ -2822,6 +2879,10 @@ impl XpraClient {
                 return;
             }
         };
+        if !self.button_held {
+            debug!("the button was released before the initiate-moveresize for window {:#x} arrived", wid);
+            return;
+        }
         let result = match resize {
             Some(dir) => window.window.drag_resize_window(dir),
             None => window.window.drag_window(),
@@ -2981,6 +3042,10 @@ impl XpraClient {
             self.process_cursor_default();
             return;
         }
+        if let Some(icon) = packet.main.get(8).and_then(Yaml::as_str).and_then(cursor::icon) {
+            self.set_cursor(icon.into());
+            return;
+        }
         if encoding != "png" {
             debug!("ignoring cursor with unsupported encoding {:?}", encoding);
             return;
@@ -2995,10 +3060,11 @@ impl XpraClient {
                 return;
             }
         };
-        // the server drew it for its own pixels: scale it with the windows it points at
-        let (w, h, rgba, xhot, yhot) = if self.scale != 1.0 {
-            let (sw, sh, scaled) = scaling::scale_rgba(w, h, &rgba, self.scale);
-            (sw, sh, scaled, (xhot as f64 * self.scale) as u32, (yhot as f64 * self.scale) as u32)
+        // the server drew it for a 100% display, whatever its applications draw for
+        let scale = cursor::pointer_size().map_or(self.screen_scale, |size| cursor::image_scale(w, h, self.screen_scale, size));
+        let (w, h, rgba, xhot, yhot) = if scale != 1.0 {
+            let (sw, sh, scaled) = scaling::scale_rgba(w, h, &rgba, scale);
+            (sw, sh, scaled, (xhot as f64 * scale) as u32, (yhot as f64 * scale) as u32)
         } else {
             (w, h, rgba, xhot, yhot)
         };
@@ -3013,7 +3079,10 @@ impl XpraClient {
                 return;
             }
         };
-        let cursor = event_loop.create_custom_cursor(source);
+        self.set_cursor(event_loop.create_custom_cursor(source).into());
+    }
+
+    fn set_cursor(&mut self, cursor: Cursor) {
         for window in self.windows.values() {
             window.window.set_cursor(cursor.clone());
         }
@@ -3281,6 +3350,27 @@ impl XpraClient {
         self.x11_hints.get_or_init(X11Hints::new).as_ref()
     }
 
+    // Apply the size constraints that are waiting, if any. They have to wait while the window is
+    // maximized: winit resizes it to have it obey them, and on Windows that ends the maximized
+    // state of one without decorations. An application that draws its own title bar often has other
+    // limits when maximized, so they come right then.
+    fn apply_size_constraints(window: &mut XpraWindow) {
+        if window.window.is_maximized() {
+            return;
+        }
+        let Some(constraints) = window.constraints.take() else {
+            return;
+        };
+        let s = window.scale();
+        let local = |(w, h): (u32, u32)| PhysicalSize::new(scaling::to_local_size(w, s), scaling::to_local_size(h, s));
+        window.window.set_min_inner_size(constraints.minimum.map(local));
+        window.window.set_max_inner_size(constraints.maximum.map(local));
+        window.window.set_resize_increments(constraints.increment.map(local));
+        let fixed_size = constraints.minimum.is_some()
+            && constraints.minimum == constraints.maximum;
+        window.window.set_resizable(!window.override_redirect && !fixed_size);
+    }
+
     fn apply_window_metadata(window: &mut XpraWindow, update: WindowMetadataUpdate) {
         if let Some(title) = update.title {
             window.set_title(title);
@@ -3288,15 +3378,10 @@ impl XpraClient {
         if let Some(decorations) = update.decorations {
             window.window.set_decorations(decorations && !window.override_redirect);
         }
-        if let Some(constraints) = update.size_constraints {
-            let s = window.scale();
-            let local = |(w, h): (u32, u32)| PhysicalSize::new(scaling::to_local_size(w, s), scaling::to_local_size(h, s));
-            window.window.set_min_inner_size(constraints.minimum.map(local));
-            window.window.set_max_inner_size(constraints.maximum.map(local));
-            window.window.set_resize_increments(constraints.increment.map(local));
-            let fixed_size = constraints.minimum.is_some()
-                && constraints.minimum == constraints.maximum;
-            window.window.set_resizable(!window.override_redirect && !fixed_size);
+        if let Some(constraints) = &update.size_constraints {
+            window.minimum = constraints.minimum;
+            window.constraints = update.size_constraints;
+            Self::apply_size_constraints(window);
         }
         if let Some(fullscreen) = update.fullscreen {
             window.window.set_fullscreen(
@@ -3304,6 +3389,7 @@ impl XpraClient {
             );
         }
         if let Some(maximized) = update.maximized {
+            window.maximized = maximized;
             window.window.set_maximized(maximized);
         }
         if let Some(iconic) = update.iconic {
@@ -3431,6 +3517,7 @@ impl XpraClient {
                     }
                     let size = window.window.inner_size();
                     window.resize(size.width, size.height);
+                    Self::apply_size_constraints(window);
                     let (x, y, w, h) = window.get_geometry();
                     debug!("updated window geometry: {:?},{:?},{:?},{:?}", x, y, w, h);
                     self.send_window_configure(wid, x, y, w, h);
@@ -3462,6 +3549,7 @@ impl XpraClient {
                 if let (Some(button), Some(window)) = (xpra_button, self.windows.get(&wid)) {
                     let pressed = state == ElementState::Pressed;
                     let (x, y) = window.last_cursor;
+                    self.button_held = pressed;
                     self.send_pointer_button(wid, button, pressed, x, y);
                 }
             }
@@ -3532,12 +3620,12 @@ impl ApplicationHandler<Packet> for XpraClient {
             // measured here because this is the first callback that hands us an `ActiveEventLoop`,
             // which is what winit enumerates monitors through. Kept on `self` so the second hello
             // that answers an authentication challenge reports the same layout.
-            self.scale = display_scale(event_loop);
+            self.screen_scale = display_scale(event_loop);
+            self.unscaled_origin = layout_origin(&local_monitors(event_loop, 1.0));
+            self.measure_display(event_loop, self.screen_scale);
             if self.scale != 1.0 {
                 info!("scaling windows by {} (set {}=off to disable)", self.scale, scaling::ENV);
             }
-            self.monitors = local_monitors(event_loop, self.scale);
-            self.desktop_size = total_display_size(&self.monitors);
             match self.desktop_size {
                 Some((w, h)) => info!("local display size: {w}x{h}"),
                 None => warn!("no local display size to report to the server"),
