@@ -709,6 +709,15 @@ The crate has both a library part (`xpra`, `src/lib.rs`) and a binary (`src/main
     ones (see **HiDPI** above) — and presents it; `resize()` takes the new *physical* inner size and
     reallocates `framebuffer` at the server-pixel equivalent (zero-filled — relies on the server re-sending
     damage after a `window-configure` round-trip rather than preserving old contents).
+  - `place.rs`: **keeps windows in view**. The application places them on the server's screen, which has neither our
+    title bars nor our taskbar. `put` (a new window) and `change` (one that the application moves or resizes) fit
+    the window *and its frame* into the part of the monitor that the taskbar leaves free (`GetMonitorInfoW`; the
+    whole monitor elsewhere, winit does not say), moving it first and shrinking it if it is still too large, down to
+    the application's minimum size. Both return where the window went, and `correct_geometry` in `client.rs` tells
+    the server when that is not what was asked for: there is no event when the window does not move, and pointer
+    positions would be off by the difference. Left alone: what the user moves, also when the application then
+    resizes it, popups, and windows that are maximized or full screen. Popups are always on top on MS Windows, or
+    the taskbar would cover a menu that opens there.
   - `draw_decoder.rs`: decodes `jpeg` (via `turbojpeg`), `png` (via `spng`) and `webp` (via `libwebp-sys`)
     payloads into raw pixel buffers — platform-independent, unchanged by the GUI backend. These are *stateless*
     (one packet in, one image out). `webp` uses `WebPDecodeBGRA`, which both allocates its output (so the pixels

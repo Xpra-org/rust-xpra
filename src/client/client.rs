@@ -57,6 +57,7 @@ use super::keymap;
 use super::link::{self, Counted, Limits, Link, Pulse, Silence};
 use super::mmap::{self, MmapArea};
 use super::pinentry::{find_pinentry, spawn_pinentry};
+use super::place::Area;
 use super::dock;
 use super::remote_logging::LogSink;
 use super::scaling;
@@ -2678,6 +2679,10 @@ impl XpraClient {
         {
             use winit::platform::windows::WindowAttributesExtWindows;
             attrs = attrs.with_skip_taskbar(metadata.skip_taskbar.unwrap_or(false));
+            // the application does not know of the taskbar, which would cover a menu that opens there
+            if override_redirect {
+                attrs = attrs.with_window_level(WindowLevel::AlwaysOnTop);
+            }
         }
         // X11 has no attribute for most hints, so they are set on the window by hand - before it
         // is mapped, since that is when the window manager decides how to place and decorate it
@@ -2758,14 +2763,12 @@ impl XpraClient {
         // once the window does. On a reparenting X11 window manager the frame is not there yet
         // either, which leaves the offset at zero and this a no-op - the `Moved` event that
         // follows the reparenting is what reports the real origin there.
-        // ... and then kept on screen: the correction above moves the frame up by the height
-        // of the title bar, which for a window the server placed at the top of its virtual
-        // screen puts that title bar - the only handle the window has - out of reach.
-        if decorated {
-            if let Some(outer) = xpra_window.to_outer_position(px, py) {
-                xpra_window.window.set_outer_position(xpra_window.on_screen_position(outer));
-            }
-        }
+        // `put` also keeps all of it in view, which the server cannot, so it is told where that is.
+        xpra_window.minimum = metadata.size_constraints.as_ref().and_then(|constraints| constraints.minimum);
+        let (x, y, w, h) = match override_redirect {
+            true => (x, y, w, h),
+            false => xpra_window.put((x, y, w, h)),
+        };
         Self::apply_window_metadata(&mut xpra_window, metadata);
         xpra_window.mapped = true;
         self.id_map.insert(window.id(), wid);
@@ -2791,7 +2794,6 @@ impl XpraClient {
         };
         let w = packet.get_u32(4);
         let h = packet.get_u32(5);
-        let s = window.scale();
         update_resize_counter(window, packet, 6);
         // The server may only be confirming what we told it. To move or resize a window, even to
         // where it is, winit would end its maximized state.
@@ -2799,13 +2801,8 @@ impl XpraClient {
             return;
         }
 
-        if let Some(outer) = window.to_outer_position(scaling::to_local(x, s), scaling::to_local(y, s)) {
-            window.window.set_outer_position(outer);
-        } else {
-            debug!("window {:#x}: absolute positioning is not supported on this platform (Wayland)", wid);
-        }
-        let size = PhysicalSize::new(scaling::to_local_size(w, s), scaling::to_local_size(h, s));
-        let _ = window.window.request_inner_size(size);
+        let placed = window.change((x, y, w, h));
+        self.correct_geometry(wid, (x, y, w, h), placed);
     }
 
     // ["window-resized", wid, w, h, resize_counter]
@@ -2822,15 +2819,24 @@ impl XpraClient {
         };
         let w = packet.get_u32(2);
         let h = packet.get_u32(3);
-        let s = window.scale();
         update_resize_counter(window, packet, 4);
         // as in `process_window_move_resize`
-        let (_, _, width, height) = window.get_geometry();
+        let (x, y, width, height) = window.get_geometry();
         if (width, height) == (w, h) {
             return;
         }
-        let size = PhysicalSize::new(scaling::to_local_size(w, s), scaling::to_local_size(h, s));
-        let _ = window.window.request_inner_size(size);
+        let placed = window.change((x, y, w, h));
+        self.correct_geometry(wid, (x, y, w, h), placed);
+    }
+
+    // Tells the server where a window went when that is not where the application wanted it. There is
+    // no event to do it when that is where the window already was.
+    fn correct_geometry(&mut self, wid: u64, wanted: Area, placed: Area) {
+        if placed != wanted {
+            debug!("window {:#x}: {:?} is not all in view, it goes to {:?}", wid, wanted, placed);
+            let (x, y, w, h) = placed;
+            self.send_window_configure(wid, x, y, w, h);
+        }
     }
 
     // ["initiate-moveresize", wid, x_root, y_root, direction, button, source_indication]
@@ -3371,7 +3377,8 @@ impl XpraClient {
         if let Some(decorations) = update.decorations {
             window.window.set_decorations(decorations && !window.override_redirect);
         }
-        if update.size_constraints.is_some() {
+        if let Some(constraints) = &update.size_constraints {
+            window.minimum = constraints.minimum;
             window.constraints = update.size_constraints;
             Self::apply_size_constraints(window);
         }
