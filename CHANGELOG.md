@@ -2,6 +2,17 @@
 
 ## [0.5.0] Unreleased
 * ✨ Features:
+  * [keep windows in view, whatever the application asks for](https://github.com/Xpra-org/rust-xpra/commit/27fae0347587b9f1fa6a2f184c4d5e3b5eebe6ba) —
+    one that was larger than the screen had its bottom behind the taskbar, one that its application moved could
+    lose its title bar above the screen, and the taskbar covered the menus that open near it
+  * [convert the line ends of copied text on MS Windows](https://github.com/Xpra-org/rust-xpra/commit/866633bcf579ac6ab513169d19b75c70491dfb73) —
+    several lines pasted in a remote terminal came out with an empty one after each
+  * [keep a window maximized, and tell the server when it is](https://github.com/Xpra-org/rust-xpra/commit/8d0744745006784ffb7c476001e007bb01d1c4d1) —
+    in an application that draws its own title bar, the button that maximizes never restored the window
+  * [ignore a request to drag a window once the button is released](https://github.com/Xpra-org/rust-xpra/commit/5100fcaf960a1b92b53535dacb06516394d6c73e) —
+    after one quick flick of its own title bar, a window could not be dragged by it again
+  * [let a server draw for this display instead of enlarging its windows](https://github.com/Xpra-org/rust-xpra/commit/3ad1caf5b0fe2aad5957e83ca5faf9ad5bb1c943) —
+    text is sharp at 150%, with a server that supports it; nothing changes with xpra's own
   * [show the user's own pointer over remote windows](https://github.com/Xpra-org/rust-xpra/commit/d09d3c485dc7594ee8977c494ad5be368121bd9b) —
     the server's picture of it was enlarged with the windows, whatever pointer size the user had chosen
   * [keep a new window's title bar on screen](https://github.com/Xpra-org/rust-xpra/commit/0e82116ca2e7dd107a1e154dd9d873538d4b3d00) —
