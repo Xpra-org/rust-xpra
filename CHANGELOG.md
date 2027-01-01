@@ -44,6 +44,8 @@
     a URL copied from a browser failed with "invalid socket address"; errors now name the phase that failed
   * [don't wait for the whole body of a refused websocket upgrade](https://github.com/Xpra-org/rust-xpra/commit/dc5acc94bf71cade6934f7a06c8ec88c2df55152) —
     a server that sent less than it had announced left the client waiting
+  * [don't panic on a machine without a machine id](https://github.com/Xpra-org/rust-xpra/commit/5fbb1a9d0d3941c860081d2abc59dd74fecd441f) —
+    the client ended before it had said hello on a Linux without `/etc/machine-id`, as containers often are
 
 ## [0.4.0] 2026-11-09
 * 🔧 Platforms, build and packaging:
