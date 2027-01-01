@@ -14,6 +14,9 @@
 //
 // `last` guards the copy<->paste feedback loop: a value we just wrote locally (a set) is recorded
 // so the very next poll doesn't report it straight back as a fresh local change.
+//
+// Windows ends the lines of a text with \r\n, and the remote applications with \n: a terminal takes
+// the \r for a line of its own. The text is converted here, so it has \n everywhere but on Windows.
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread;
@@ -45,7 +48,7 @@ pub fn start_clipboard_loop(proxy: EventLoopProxy<Packet>, set_rx: Receiver<Stri
         info!("clipboard thread started");
         // seed `last` with whatever is already on the clipboard so we don't forward the
         // pre-existing selection to the server the moment we connect.
-        let mut last = ctx.get_contents().unwrap_or_default();
+        let mut last = ctx.get_contents().map(from_local).unwrap_or_default();
         loop {
             match set_rx.recv_timeout(POLL_INTERVAL) {
                 // the UI thread wants text put on the OS clipboard (a paste from the remote):
@@ -59,7 +62,7 @@ pub fn start_clipboard_loop(proxy: EventLoopProxy<Packet>, set_rx: Receiver<Stri
                 // idle tick: has the local clipboard changed (a local copy)? get_contents errors
                 // on a non-utf8 selection (an image, say) - we only sync text, so ignore those.
                 Err(RecvTimeoutError::Timeout) => {
-                    if let Ok(text) = ctx.get_contents() {
+                    if let Ok(text) = ctx.get_contents().map(from_local) {
                         if !text.is_empty() && text != last {
                             last = text.clone();
                             if proxy.send_event(client_packet("clipboard-changed", &text)).is_err() {
@@ -79,8 +82,13 @@ pub fn start_clipboard_loop(proxy: EventLoopProxy<Packet>, set_rx: Receiver<Stri
 // Write text to the OS clipboard and remember it as `last`, so the next poll doesn't mistake our
 // own write for a local copy and bounce it back to the server.
 fn apply_set(ctx: &mut ClipboardContext, text: String, last: &mut String) {
-    match ctx.set_contents(text.clone()) {
+    let text = from_local(text);
+    match ctx.set_contents(if cfg!(windows) { text.replace('\n', "\r\n") } else { text.clone() }) {
         Ok(()) => *last = text,
         Err(e) => warn!("failed to set the clipboard: {}", e),
     }
+}
+
+fn from_local(text: String) -> String {
+    if cfg!(windows) { text.replace("\r\n", "\n") } else { text }
 }
